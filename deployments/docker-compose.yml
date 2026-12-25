@@ -1,0 +1,106 @@
+name: recallflow
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    pull_policy: never
+    container_name: recallflow-postgres
+    ports:
+      - "127.0.0.1:38432:5432"
+    environment:
+      POSTGRES_DB: recallflow
+      POSTGRES_USER: recallflow
+      POSTGRES_PASSWORD: recallflow
+    volumes:
+      - recallflow-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "recallflow", "-d", "recallflow"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  redis:
+    image: redis:7.4-alpine
+    pull_policy: never
+    container_name: recallflow-redis
+    ports:
+      - "127.0.0.1:38379:6379"
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - recallflow-redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  minio:
+    image: cgr.dev/chainguard/minio:latest
+    pull_policy: never
+    container_name: recallflow-minio
+    ports:
+      - "127.0.0.1:38900:9000"
+      - "127.0.0.1:38901:9001"
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    command: ["server", "/data", "--console-address", ":9001"]
+    volumes:
+      - recallflow-minio-data:/data
+
+  backend:
+    build:
+      context: ..
+      dockerfile: deployments/backend.Dockerfile
+    image: recallflow-backend:local
+    container_name: recallflow-backend
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:38080:38080"
+    env_file:
+      - path: ../backend/.env
+        required: false
+    environment:
+      SERVER_PORT: 38080
+      DATABASE_URL: postgresql+asyncpg://recallflow:recallflow@postgres:5432/recallflow
+      REDIS_URL: redis://redis:6379/0
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin
+      MINIO_BUCKET: recallflow-docs
+      SANDBOX_CONTAINER_MODE: "1"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:38080/healthz')"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  frontend:
+    build:
+      context: ..
+      dockerfile: deployments/frontend.Dockerfile
+    image: recallflow-frontend:local
+    container_name: recallflow-frontend
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:38173:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:80/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+volumes:
+  recallflow-postgres-data:
+  recallflow-redis-data:
+  recallflow-minio-data:
