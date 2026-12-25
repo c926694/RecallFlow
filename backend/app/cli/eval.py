@@ -11,7 +11,7 @@ from app.modules.eval.schemas import RunEvalReq
 from app.modules.user.service import DEFAULT_TENANT_ID
 
 
-async def _run_cli(mode: str, top_k: int) -> None:
+async def _run_cli(mode: str, top_k: int, suite: str) -> None:
     settings = get_settings()
     engine, session_factory = create_engine_and_session(settings.database_url)
     redis = create_redis_client(settings.redis_url)
@@ -28,12 +28,18 @@ async def _run_cli(mode: str, top_k: int) -> None:
         await container.user_service.ensure_default_admin()
         async with session_factory() as session:
             admin = await container.user_service._repo.find_user_by_username(session, DEFAULT_TENANT_ID, "admin")
-        seeded = await container.eval_service.seed_enterprise_benchmark(DEFAULT_TENANT_ID, admin.id)
+        if suite == "large":
+            seeded = await container.eval_service.seed_large_enterprise_benchmark(DEFAULT_TENANT_ID, admin.id)
+        else:
+            seeded = await container.eval_service.seed_enterprise_benchmark(DEFAULT_TENANT_ID, admin.id)
         dataset_id = int(seeded["dataset"]["id"])
         run = await container.eval_service.run_dataset(
             DEFAULT_TENANT_ID, admin.id, dataset_id, RunEvalReq(top_k=top_k, mode=mode)
         )
         report = {
+            "suite": suite,
+            "document_count": len(seeded["documents"]),
+            "case_count": len(seeded["dataset"]["cases"]),
             "run_id": str(run.id),
             "mode": run.mode,
             "top_k": run.top_k,
@@ -50,10 +56,11 @@ async def _run_cli(mode: str, top_k: int) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="RecallFlow 本地离线基准评测工具")
+    parser.add_argument("--suite", choices=["standard", "large"], default="standard")
     parser.add_argument("--mode", choices=["retrieval_only", "full_pipeline"], default="retrieval_only")
     parser.add_argument("--top-k", type=int, default=5)
     args = parser.parse_args()
-    asyncio.run(_run_cli(args.mode, args.top_k))
+    asyncio.run(_run_cli(args.mode, args.top_k, args.suite))
 
 
 if __name__ == "__main__":

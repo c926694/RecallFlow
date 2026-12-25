@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+import re
 from typing import Any, Protocol
 
 from sqlalchemy import delete, func, or_, select, text, update
@@ -445,25 +446,26 @@ class SQLRepository:
     async def keyword_search(
         self, session: AsyncSession, tenant_id: int, user_id: int, kb_ids: list[int], query_text: str, limit: int
     ) -> list[ChunkHit]:
-        if not kb_ids or not query_text.strip():
+        tsq = _build_or_tsquery(query_text)
+        if not kb_ids or not tsq:
             return []
         sql = text(
             """
             SELECT id, kb_id, doc_id, parent_chunk_id, content, heading_path, page_num,
-                   start_offset, end_offset, ts_rank_cd(tsv, plainto_tsquery('simple', :q))::float8 AS score
+                   start_offset, end_offset, ts_rank_cd(tsv, to_tsquery('simple', :tsq))::float8 AS score
             FROM document_chunks
             WHERE tenant_id = :tenant_id
               AND kb_id = ANY(:kb_ids)
               AND chunk_type = 'child'
               AND (visibility = 'tenant' OR owner_user_id = :user_id)
-              AND tsv @@ plainto_tsquery('simple', :q)
+              AND tsv @@ to_tsquery('simple', :tsq)
             ORDER BY score DESC, id ASC
             LIMIT :limit
             """
         )
         rows = (
             await session.execute(
-                sql, {"tenant_id": tenant_id, "kb_ids": kb_ids, "user_id": user_id, "q": query_text, "limit": limit}
+                sql, {"tenant_id": tenant_id, "kb_ids": kb_ids, "user_id": user_id, "tsq": tsq, "limit": limit}
             )
         ).mappings().all()
         return [
@@ -645,3 +647,24 @@ class SQLRepository:
             WikiIssue.is_auto.is_(True),
         )
         await session.execute(stmt)
+
+
+_TSQUERY_TOKEN_RE = re.compile(r"[0-9a-zA-Z\u4e00-\u9fff]+")
+
+
+def _build_or_tsquery(query_text: str, max_terms: int = 32) -> str:
+    # 优先使用长度 >= 2 的词项（jieba 词、中文二元组与英文词），减少单字虚词对排序的噪声
+    raw_tokens = _TSQUERY_TOKEN_RE.findall(query_text.lower())
+    multi_char: list[str] = []
+    single_char: list[str] = []
+    seen: set[str] = set()
+    for tok in raw_tokens:
+        if tok in seen:
+            continue
+        seen.add(tok)
+        if len(tok) >= 2:
+            multi_char.append(tok)
+        else:
+            single_char.append(tok)
+    selected = (multi_char or single_char)[:max_terms]
+    return " | ".join(selected)

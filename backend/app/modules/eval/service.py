@@ -244,38 +244,81 @@ class EvalService:
         return to_run_schema(run)
 
     async def seed_enterprise_benchmark(self, tenant_id: int, user_id: int) -> dict[str, Any]:
-        # 1. 创建企业基准知识库并导入 testdata/enterprise 下的 Markdown 文档
+        return await self._seed_benchmark_from_dir(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            kb_name="星云科技企业知识库（基准集）",
+            kb_description="自动导入的企业产品手册、会议纪要、员工手册与技术方案基准语料",
+            corpus_subdir="enterprise",
+            benchmark_filename="enterprise_benchmark.json",
+            glob_patterns=("*.md",),
+        )
+
+    async def seed_large_enterprise_benchmark(self, tenant_id: int, user_id: int) -> dict[str, Any]:
+        return await self._seed_benchmark_from_dir(
+            tenant_id=tenant_id,
+            user_id=user_id,
+            kb_name="大规模真实企业文档知识库（54题基准集）",
+            kb_description="基于阿里巴巴 Java 开发手册、AWS Well-Architected Security Pillar、阿里云 AI Agent 白皮书与 Google 代码审查规范构建的大规模企业检索评测库",
+            corpus_subdir="enterprise_large",
+            benchmark_filename="enterprise_large_benchmark.json",
+            glob_patterns=("*.pdf", "*.md"),
+        )
+
+    async def _seed_benchmark_from_dir(
+        self,
+        tenant_id: int,
+        user_id: int,
+        kb_name: str,
+        kb_description: str,
+        corpus_subdir: str,
+        benchmark_filename: str,
+        glob_patterns: tuple[str, ...],
+    ) -> dict[str, Any]:
+        # 1. 创建目标基准知识库并导入指定目录下的企业文档语料
         testdata_dir = Path(__file__).resolve().parents[3] / "testdata"
-        bench_path = testdata_dir / "eval" / "enterprise_benchmark.json"
+        bench_path = testdata_dir / "eval" / benchmark_filename
         source = json.loads(bench_path.read_text(encoding="utf-8"))
 
         kb = await self._knowledge.create_kb(
             tenant_id,
             user_id,
             KnowledgeBaseReq(
-                name="星云科技企业知识库（基准集）",
-                description="自动导入的企业产品手册、会议纪要、员工手册与技术方案基准语料",
+                name=kb_name,
+                description=kb_description,
             ),
         )
-        enterprise_dir = testdata_dir / "enterprise"
+        corpus_dir = testdata_dir / corpus_subdir
+        files: list[Path] = []
+        for pattern in glob_patterns:
+            files.extend(corpus_dir.glob(pattern))
+        files = sorted({p for p in files if p.is_file()}, key=lambda p: p.name)
+
+        mime_by_ext = {
+            ".md": "text/markdown",
+            ".pdf": "application/pdf",
+            ".txt": "text/plain",
+            ".html": "text/html",
+        }
         doc_id_by_name: dict[str, str] = {}
         docs: list[dict[str, Any]] = []
-        for md_file in sorted(enterprise_dir.glob("*.md")):
+        for doc_file in files:
             uploaded = await self._knowledge.upload_document(
                 tenant_id=tenant_id,
                 user_id=user_id,
                 kb_id=kb.id,
-                filename=md_file.name,
-                mime_type="text/markdown",
-                content=md_file.read_bytes(),
+                filename=doc_file.name,
+                mime_type=mime_by_ext.get(doc_file.suffix.lower(), "application/octet-stream"),
+                content=doc_file.read_bytes(),
+                publish_event=False,
             )
             # 直接同步完成基准语料入库，确保评测立即可用
             await self._knowledge.ingest_document(tenant_id, kb.id, uploaded.id, uploaded.version)
             ready_doc = await self._knowledge.get_document(tenant_id, user_id, uploaded.id)
-            doc_id_by_name[md_file.name] = str(ready_doc.id)
+            doc_id_by_name[doc_file.name] = str(ready_doc.id)
             docs.append(ready_doc.model_dump(mode="json"))
 
-        # 2. 绑定文档 ID 创建 12 题基准评测集
+        # 2. 绑定已入库文档 ID 创建评测测试集
         case_reqs: list[EvalCaseReq] = []
         for item in source["cases"]:
             doc_ids = [doc_id_by_name[name] for name in item.get("expected_doc_names", []) if name in doc_id_by_name]

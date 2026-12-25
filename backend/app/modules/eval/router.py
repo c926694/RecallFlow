@@ -38,6 +38,15 @@ async def seed_benchmark(
     return ok(await svc.seed_enterprise_benchmark(auth.tenant_id, auth.user_id))
 
 
+# 一键导入大规模真实企业文档语料与 54 题评测基准集接口
+@router.post("/datasets/seed-large-benchmark")
+async def seed_large_benchmark(
+    auth: CurrentAuth = Depends(get_current_auth),
+    svc: EvalService = Depends(get_eval_service),
+) -> Response[dict[str, Any]]:
+    return ok(await svc.seed_large_enterprise_benchmark(auth.tenant_id, auth.user_id))
+
+
 # 删除指定评测测试集接口
 @router.delete("/datasets/{dataset_id}")
 async def delete_dataset(

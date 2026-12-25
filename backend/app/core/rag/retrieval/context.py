@@ -51,6 +51,11 @@ def expand_and_merge_parents(
 
         def flush_block() -> None:
             kb_cfg = kb_configs[cur_parent.kb_id]
+            full_content = (
+                f"{cur_heading}\n{cur_content}"
+                if cur_heading and cur_heading not in cur_content
+                else cur_content
+            )
             cit = Citation(
                 index=0,
                 kb_id=cur_parent.kb_id,
@@ -62,10 +67,10 @@ def expand_and_merge_parents(
                 heading_path=cur_heading,
                 start_offset=cur_start,
                 end_offset=cur_end,
-                snippet=truncate_chars(cur_content, 320),
+                snippet=truncate_chars(full_content, 320),
                 score=round(cur_score, 4),
             )
-            merged_blocks.append((cur_score, ContextBlock(citation=cit, content=cur_content)))
+            merged_blocks.append((cur_score, ContextBlock(citation=cit, content=full_content)))
 
         for nxt_parent, nxt_score, nxt_chunk_id in entries[1:]:
             if nxt_parent.start_offset <= cur_end + 80 and len(cur_content) + len(nxt_parent.content) <= 3200:

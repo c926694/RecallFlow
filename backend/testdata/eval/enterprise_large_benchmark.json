@@ -1,0 +1,342 @@
+{
+  "name": "大规模真实企业文档检索评测基准集（54题）",
+  "description": "基于阿里巴巴 Java 开发手册（黄山版）、AWS Well-Architected Security Pillar、阿里云 AI Agent 企业白皮书（8大核心章节）与 Google Engineering Practices 共 11 篇大规模真实企业文档（55页+240页PDF及9篇长Markdown，约82万字符、5100+父子分片）构建的 54 题多维度 RAG 检索评测集，覆盖精确规约、表格参数、深层章节定位、中英混合与跨文档检索。",
+  "cases": [
+    {
+      "id": "large-01",
+      "query": "阿里巴巴 Java 开发手册中，为什么强制禁止使用 java.sql.Date、java.sql.Time 和 java.sql.Timestamp？",
+      "expected_answer": "java.sql.Date 不记录时间调用 getHours() 会抛异常，java.sql.Time 不记录日期调用 getYear() 会抛异常，java.sql.Timestamp 构造方法存储秒和纳秒且在 Date.after 比较时可能触发 JDK BUG。",
+      "expected_doc_names": ["01-alibaba-java-coding-guidelines-huangshan.pdf"]
+    },
+    {
+      "id": "large-02",
+      "query": "阿里巴巴 Java 开发手册对单元测试的语句覆盖率和核心模块分支覆盖率有什么基本目标要求？",
+      "expected_answer": "单测的基本目标是语句覆盖率达到 70%，核心模块的语句覆盖率和分支覆盖率都要达到 100%。",
+      "expected_doc_names": ["01-alibaba-java-coding-guidelines-huangshan.pdf"]
+    },
+    {
+      "id": "large-03",
+      "query": "调用 RPC、二方包或动态生成类的方法时，为什么强制使用 Throwable 拦截异常而不是 Exception？",
+      "expected_answer": "二方包类冲突或字节码修改框架（如 ASM）可能导致运行期抛出 NoSuchMethodError，catch Exception 无法拦截导致堆栈上抛影响核心业务。",
+      "expected_doc_names": ["01-alibaba-java-coding-guidelines-huangshan.pdf"]
+    },
+    {
+      "id": "large-04",
+      "query": "MySQL 建表规约中允许字段适当冗余以提高查询性能，冗余字段应遵循哪三条原则？",
+      "expected_answer": "1）不是频繁修改的字段；2）不是唯一索引的字段；3）不是 varchar 超长字段，更不能是 text 字段。",
+      "expected_doc_names": ["01-alibaba-java-coding-guidelines-huangshan.pdf"]
+    },
+    {
+      "id": "large-05",
+      "query": "为什么不推荐使用 iBATIS 自带的 queryForList(statementName, start, size) 方法？",
+      "expected_answer": "它会在数据库取出该 SQL 对应的全部记录后再通过 subList 截取子集合，线上曾因此引发 OOM。",
+      "expected_doc_names": ["01-alibaba-java-coding-guidelines-huangshan.pdf"]
+    },
+    {
+      "id": "large-06",
+      "query": "In AWS Well-Architected Security Pillar, what are the three groups of human identities that require access to AWS environments?",
+      "expected_answer": "Human identities are categorized into three groups: workforce (administrators, developers, operators), third parties (contractors, vendors, partners), and users.",
+      "expected_doc_names": ["02-aws-well-architected-security-pillar.pdf"]
+    },
+    {
+      "id": "large-07",
+      "query": "How does SEC03-BP04 recommend using IAM Access Analyzer to reduce permissions continuously?",
+      "expected_answer": "Use IAM Access Analyzer to identify resources like S3 buckets or IAM roles shared with external entities, and use IAM Access Analyzer policy generation to create fine-grained permission policies based on access activity, testing in lower environments before production.",
+      "expected_doc_names": ["02-aws-well-architected-security-pillar.pdf"]
+    },
+    {
+      "id": "large-08",
+      "query": "What are the common anti-patterns listed in SEC04-BP01 Configure service and application logging?",
+      "expected_answer": "Common anti-patterns include storing logs in perpetuity or deleting them too soon, allowing everybody to access logs, relying entirely on manual processes for log governance, storing every single type of log just in case, and checking log integrity only when necessary.",
+      "expected_doc_names": ["02-aws-well-architected-security-pillar.pdf"]
+    },
+    {
+      "id": "large-09",
+      "query": "Under SEC05-BP02 Control traffic flow within your network layers, how are network layers primarily defined in AWS?",
+      "expected_answer": "Within AWS, network layers are primarily defined using subnets according to IP address ranges within an Amazon VPC, or using different VPCs such as grouping microservice environments by business domain.",
+      "expected_doc_names": ["02-aws-well-architected-security-pillar.pdf"]
+    },
+    {
+      "id": "large-10",
+      "query": "What is the desired outcome of SEC06-BP05 Automate compute protection in AWS Security Pillar?",
+      "expected_answer": "Automated systems perform all scanning and patching of compute resources, and automated verification checks that software images and dependencies come from trusted sources and have not been tampered with.",
+      "expected_doc_names": ["02-aws-well-architected-security-pillar.pdf"]
+    },
+    {
+      "id": "large-11",
+      "query": "In SEC10-BP06 Pre-deploy tools, which AWS anomaly detection systems are recommended to reduce the burden of common threshold-based alerts?",
+      "expected_answer": "Amazon GuardDuty, AWS CloudTrail Insights, and Amazon CloudWatch Anomaly Detection.",
+      "expected_doc_names": ["02-aws-well-architected-security-pillar.pdf"]
+    },
+    {
+      "id": "large-12",
+      "query": "Agentic Application 参考架构中，哪三个互相正交的视图用于理解同一套系统？各自回答什么问题？",
+      "expected_answer": "组件视图回答系统由什么组成，平台视图回答组件在哪里运行及由谁负责，生命周期视图回答系统如何从架构决策走向运行并持续治理改进。",
+      "expected_doc_names": ["03-aliyun-agent-reference-architecture.md"]
+    },
+    {
+      "id": "large-13",
+      "query": "企业级 Agentic Application 架构设计呈现哪几项核心设计原则？Model 与 Harness 为什么要解耦？",
+      "expected_answer": "包括 Model 与 Harness 解耦、编排层与 Runtime 解耦、状态外置且执行实例可替换、自主性与权限及可验证性匹配等；模型升级可能使补偿性 Prompt 或控制失效，因此需整体评估但实现不强绑定。",
+      "expected_doc_names": ["03-aliyun-agent-reference-architecture.md"]
+    },
+    {
+      "id": "large-14",
+      "query": "参考架构中 Context、State、Memory、Knowledge 与 Skill 这五类对象的生命周期和一致性要求有什么区别？",
+      "expected_answer": "Context 是单次模型调用级且持续重建不作事实来源；State 是任务级需强一致持久化；Memory 跨任务跨会话需写入更新遗忘与隐私治理；Knowledge 与组织内容同步需权限过滤与来源追溯；Skill 作为版本化能力资产发布复用回滚。",
+      "expected_doc_names": ["03-aliyun-agent-reference-architecture.md"]
+    },
+    {
+      "id": "large-15",
+      "query": "Agentic Application 参考架构中，一次受控行动至少需要经过哪六个环节？",
+      "expected_answer": "能力选择、身份与权限判定、参数校验、隔离环境执行、结果校验，以及状态与审计记录。",
+      "expected_doc_names": ["03-aliyun-agent-reference-architecture.md"]
+    },
+    {
+      "id": "large-16",
+      "query": "Agent 与沙箱的两种部署关系 Agent use sandbox 和 Agent in sandbox 有什么区别？分别适合什么负载？",
+      "expected_answer": "Agent use sandbox 将编排逻辑放在沙箱外按步骤调用代码或浏览器工具，适合工具执行负载；Agent in sandbox 让 Agent 进程和工具链共同运行在沙箱内，适合需要完整项目环境和持续进程的长时任务。",
+      "expected_doc_names": ["04-aliyun-agent-runtime-sandbox.md"]
+    },
+    {
+      "id": "large-17",
+      "query": "All-in-One（AIO）沙箱环境解决什么问题？把哪些工具放在共享工作空间中？",
+      "expected_answer": "AIO 环境把浏览器、代码解释器和终端放在可共享文件的工作空间中，减少跨工具连续任务中反复上传下载、路径转换和版本对齐的成本。",
+      "expected_doc_names": ["04-aliyun-agent-runtime-sandbox.md"]
+    },
+    {
+      "id": "large-18",
+      "query": "沙箱长时任务在实例失联后恢复时，什么是围栏机制？为什么需要执行代次？",
+      "expected_answer": "失去心跳不代表旧进程已停止，平台通过执行代次区分接管前后两次执行，并由受保护的存储或写入入口拒绝旧代次写入，防止旧实例继续污染任务或工作区，这类机制称为围栏。",
+      "expected_doc_names": ["04-aliyun-agent-runtime-sandbox.md"]
+    },
+    {
+      "id": "large-19",
+      "query": "沙箱用于训练与评测时，Template、Snapshot、Fork 与 Reset 四项能力分别解决什么问题？",
+      "expected_answer": "Template 提供一致起点，Snapshot 保存已完成准备工作的运行状态，Fork 从同一快照创建独立分支支持并行探索，Reset 将环境恢复到约定初始条件防止上一轮污染下一轮。",
+      "expected_doc_names": ["04-aliyun-agent-runtime-sandbox.md"]
+    },
+    {
+      "id": "large-20",
+      "query": "Agent 运行时状态存储中，Event Log 为什么不需要所有任务争用同一条全局日志？合理的强一致边界是什么？",
+      "expected_answer": "合理的边界通常是任务、会话或业务对象，同一任务内部状态变化保持明确先后关系，相互独立的任务可并发执行，避免锁进低效的全局串行系统。",
+      "expected_doc_names": ["05-aliyun-agent-state-memory-storage.md"]
+    },
+    {
+      "id": "large-21",
+      "query": "分层工作区的底部、中间和顶部三层分别存放什么内容？核心思想是什么？",
+      "expected_answer": "底部是可复用只读基础层（运行环境、依赖、模板和公共数据），中间是任务或租户可共享数据层，顶部是当前任务独占可写层；核心思想是共享不变部分、隔离变化部分。",
+      "expected_doc_names": ["05-aliyun-agent-state-memory-storage.md"]
+    },
+    {
+      "id": "large-22",
+      "query": "Artifact Store 中的 Artifact 与普通临时文件有什么本质区别？需要附带哪些元数据？",
+      "expected_answer": "Artifact 需要稳定定位、长期保留、权限控制并可作为后续任务可信输入；需附带来源任务、创建时间、版本、生成 Agent、输入依据、审批状态、权限范围和保留策略等元数据。",
+      "expected_doc_names": ["05-aliyun-agent-state-memory-storage.md"]
+    },
+    {
+      "id": "large-23",
+      "query": "长期记忆分层模型使用哪两个独立的正交维度来组织记忆？各自包含哪些分类？",
+      "expected_answer": "第一个维度按来源分为用户显式表达、Agent 行为归纳、外部业务事实三类；第二个维度按稳定性分为人设与身份层、画像层、事件偏好层三层。",
+      "expected_doc_names": ["05-aliyun-agent-state-memory-storage.md"]
+    },
+    {
+      "id": "large-24",
+      "query": "Lakebase 的本体（Ontology）建模围绕哪四个要素展开？本体内部由哪三层递进组织？",
+      "expected_answer": "围绕对象、关系、动作和规则四个要素展开；内部由语义层、数据流转层和智能决策层三层递进组织。",
+      "expected_doc_names": ["05-aliyun-agent-state-memory-storage.md"]
+    },
+    {
+      "id": "large-25",
+      "query": "AI 网关中 Higress 的 ai-token-ratelimit 和 ai-quota 插件分别如何统计与扣减额度？为什么不能宣称严格并发预算？",
+      "expected_answer": "ai-token-ratelimit 在请求阶段检查窗口、响应结束后累计实际 Token；ai-quota 按 consumer 检查余额并在响应结束后扣减，二者均属于检查加后结算机制，不具备严格并发预留能力。",
+      "expected_doc_names": ["06-aliyun-ai-gateway-traffic-governance.md"]
+    },
+    {
+      "id": "large-26",
+      "query": "Gateway API Inference Extension 的 InferencePool 和端点选择器 EPP 与 llm-d 之间是什么关系？",
+      "expected_answer": "InferencePool 已有稳定 v1 API 描述推理后端集合，EPP 根据实现调度；v1.6.0 聚焦 API、符合性验证和轻量 EPP，完整 EPP 实现迁往 llm-d。",
+      "expected_doc_names": ["06-aliyun-ai-gateway-traffic-governance.md"]
+    },
+    {
+      "id": "large-27",
+      "query": "MCP Gateway 处理请求的准入四步流程是什么？为什么说逐请求元数据不能替代身份和权限判断？",
+      "expected_answer": "四步流程为认证、协议校验、授权、转发；逐请求元数据只服务于协议校验和转发，说明协议形态与能力，不能替代独立凭据完成的认证和授权判断。",
+      "expected_doc_names": ["06-aliyun-ai-gateway-traffic-governance.md"]
+    },
+    {
+      "id": "large-28",
+      "query": "将已有 REST API 暴露为 MCP 工具时，如何防止请求模板变成 SSRF 入口以及如何保证数据库只读查询安全？",
+      "expected_answer": "请求模板必须做参数编码并限制可变主机、路径和出站目标防止 SSRF；数据库工具不能仅靠字符串前缀判断只读 SQL，应结合受限数据库账户、受支持查询接口与资源端权限。",
+      "expected_doc_names": ["06-aliyun-ai-gateway-traffic-governance.md"]
+    },
+    {
+      "id": "large-29",
+      "query": "Agent Client Protocol（ACP）和 Agent2Agent Protocol（A2A）的适用范围与版本成熟状态有什么区别？",
+      "expected_answer": "ACP 主要服务于编辑器和 IDE 等客户端与编码 Agent 的交互，ACP v2 仍为 Draft；A2A 面向 Agent 间通信与任务协作，其 v1.0.0 已正式发布。",
+      "expected_doc_names": ["06-aliyun-ai-gateway-traffic-governance.md"]
+    },
+    {
+      "id": "large-30",
+      "query": "Multi-Agent 协作编排中，Coding Agent 接入团队时内部的子代理会自动成为团队成员吗？",
+      "expected_answer": "不会，Coding Agent 内部的子代理仍由当前 Harness 管理，不因接入而自动成为团队成员，只有需要独立分派或管理时才建立相应成员身份。",
+      "expected_doc_names": ["07-aliyun-multi-agent-orchestration.md"]
+    },
+    {
+      "id": "large-31",
+      "query": "多智能体协作的团队级停止条件需要在根 Task 开始前约定哪些具体维度？",
+      "expected_answer": "包括总体时间或成本预算、最大委派深度、派生任务数量、单项任务重试次数、结果返工轮次，以及连续多轮没有新增有效产物或状态进展时的处理方式。",
+      "expected_doc_names": ["07-aliyun-multi-agent-orchestration.md"]
+    },
+    {
+      "id": "large-32",
+      "query": "Multi-Agent 团队共享上下文时，Handoff 交接内容应按哪四类信息组织？",
+      "expected_answer": "按目标、已知事实、待处理事项和可用引用（Task、数据和 Artifact 引用）四类组织，遵循最小充分原则。",
+      "expected_doc_names": ["07-aliyun-multi-agent-orchestration.md"]
+    },
+    {
+      "id": "large-33",
+      "query": "Multi-Agent 团队通信模式有哪三种？各自适用什么场景和注意事项？",
+      "expected_answer": "Direct/Handoff 适用于能力边界清晰的直接交接；Shared Message Space 适用于探索讨论与复核需防噪声；Event-driven/Publish-Subscribe 适用于大规模异步团队需处理重复投递与顺序变化。",
+      "expected_doc_names": ["07-aliyun-multi-agent-orchestration.md"]
+    },
+    {
+      "id": "large-34",
+      "query": "AI 可观测数据采集架构划分为哪四层？其中被观测对象层覆盖哪些组件？",
+      "expected_answer": "划分为被观测对象层、采集接入层等四层；被观测对象层覆盖高代码 Agent 应用、Coding 与通用 Agent、AI 网关、推理服务、MCP 与工具服务、执行沙箱及 Pod、容器、主机和 GPU。",
+      "expected_doc_names": ["08-aliyun-agent-observability.md"]
+    },
+    {
+      "id": "large-35",
+      "query": "LoongSuite Python 自动插桩如何安装和启动？LoongSuite Pilot 支持哪些 Coding Agent 的观测采集？",
+      "expected_answer": "安装 loongsuite-distro 后通过 loongsuite-bootstrap 安装匹配 Instrumentation 再用 loongsuite-instrument 启动；LoongSuite Pilot 支持 Qwen Code CLI、Qoder 系列、Claude Code、Codex、Cursor 等。",
+      "expected_doc_names": ["08-aliyun-agent-observability.md"]
+    },
+    {
+      "id": "large-36",
+      "query": "Agent 全链路观测分析中，ENTRY、AGENT、WORKFLOW 与 STEP 四种执行语义分别表达什么操作与观测边界？",
+      "expected_answer": "ENTRY 表达一次外部请求或交互完整处理；AGENT 表达一次实际 Agent 调用；WORKFLOW 表达多节点分支编排过程；STEP 仅在能可靠识别 ReAct 轮次时记录一次推理与行动迭代。",
+      "expected_doc_names": ["08-aliyun-agent-observability.md"]
+    },
+    {
+      "id": "large-37",
+      "query": "Agent 审计的最小证据链需要包含哪四个方面？为什么不能只记录 Prompt 或最终回答？",
+      "expected_answer": "需要包含主体与范围、意图与授权、执行事实、结果与证据四个方面，且需关联应用侧埋点与运行环境遥测，不能把模型调用意图当成工具已成功执行。",
+      "expected_doc_names": ["08-aliyun-agent-observability.md"]
+    },
+    {
+      "id": "large-38",
+      "query": "对于 vLLM 和 SGLang 等推理引擎，为什么仅看 HTTP 耗时和 GPU 利用率不够？完整推理引擎可观测性应覆盖什么？",
+      "expected_answer": "HTTP 耗时无法区分排队、Prefill 和 Decode，GPU 利用率无法定位具体请求或调度抖动；应同时覆盖模型级指标、Pod 与 GPU 资源指标、单请求调用链及引擎内部并发调度现场。",
+      "expected_doc_names": ["08-aliyun-agent-observability.md"]
+    },
+    {
+      "id": "large-39",
+      "query": "Agent 安全章节中引用的 IBM 602 家数据泄露机构调研和 Hugging Face 跨系统攻击事件给出了哪些关键统计数据？",
+      "expected_answer": "IBM 调研显示 21% 发生过涉及 AI 的安全事件，其中 92% 缺乏适当 AI 访问控制；Hugging Face 入侵活动跨度约 4.5 天，估计约 700 个 Agent 参与，还原约 1.76 万次攻击行为。",
+      "expected_doc_names": ["09-aliyun-agent-security.md"]
+    },
+    {
+      "id": "large-40",
+      "query": "阿里云数据安全中心将数据分类分级分为哪几个安全级别？主要依据哪些国家或行业标准？",
+      "expected_answer": "分为 S1、S2、S3、S4 四个安全级别，主要依据 GB/T 35273-2020 个人信息安全规范、JRT 0197-2020 金融数据安全分级指南及 YDT3751-2020 车联网数据安全技术要求等。",
+      "expected_doc_names": ["09-aliyun-agent-security.md"]
+    },
+    {
+      "id": "large-41",
+      "query": "大模型与 RAG 数据存储隔离方案中，阿里云支持外接哪些存储服务？各自承担什么数据？",
+      "expected_answer": "支持外接 OSS（训练测试集、知识库）、ES（测试数据、长期记忆）、ADB（向量数据）、SLS（历史会话、审计日志、观测数据）以及 NAS（模型文件），并均做到租户化安全隔离。",
+      "expected_doc_names": ["09-aliyun-agent-security.md"]
+    },
+    {
+      "id": "large-42",
+      "query": "Agent 身份安全管控闭环中，Token Vault 如何实现无密钥开发？Cedar 策略如何实现动态授权？",
+      "expected_answer": "敏感凭据由 KMS 加密托管在 Token Vault，运行时按 Agent ID 和用户授权获取短期令牌实现无密钥开发；通过 Cedar 策略加 AI 网关可基于用户、Agent 与对话上下文条件（如下单金额小于 1000）动态授权。",
+      "expected_doc_names": ["09-aliyun-agent-security.md"]
+    },
+    {
+      "id": "large-43",
+      "query": "云安全中心如何通过 AI 资产自动发现与盘点避免出现游离于安全管理之外的影子 Agent？",
+      "expected_answer": "自动识别 ECS、PAI、ACK 中的计算节点到 Ollama、LM Studio 等组件，并将资产盘点延伸到 Agent 实例、任务会话、MCP 服务与连接器、技能工具配置及 NHI 凭据。",
+      "expected_doc_names": ["09-aliyun-agent-security.md"]
+    },
+    {
+      "id": "large-44",
+      "query": "AI 资产管理中，Prompt 发布灰度如何通过 stable 和 canary 标签进行？长任务执行中可以自动更换 Prompt 吗？",
+      "expected_answer": "通过调整 stable、canary 等标签指向已验证版本实现灰度与回滚，历史版本内容不变；已开始的长任务不宜在执行中自动更换 Prompt，应在任务或会话开始时解析一次并在该执行边界保持不变。",
+      "expected_doc_names": ["10-aliyun-ai-asset-management.md"]
+    },
+    {
+      "id": "large-45",
+      "query": "MCP Server 进入企业资源中心有哪三种方式？各自如何进行治理？",
+      "expected_answer": "一是通过框架或 SDK 启动时自动注册到 Registry；二是将已有 HTTP 或 RPC API 经声明与参数映射转换为 MCP 能力；三是导入外部提供商或公共市场并补充负责人、可见范围、风险等级和认证配置。",
+      "expected_doc_names": ["10-aliyun-ai-asset-management.md"]
+    },
+    {
+      "id": "large-46",
+      "query": "Nacos 3.3 版本线的 AI 发布 Pipeline 纳入了哪五类资源？紧急跳过 Pipeline 强制发布有什么要求？",
+      "expected_answer": "纳入了 Skill、Prompt、MCP Server、AgentSpec 和 Agent 五类资源；管理员应急强制发布跳过 Pipeline 时必须保留明确原因和审计记录。",
+      "expected_doc_names": ["10-aliyun-ai-asset-management.md"]
+    },
+    {
+      "id": "large-47",
+      "query": "Nacos 与 Context Compiler 之间的职责边界是什么？二者通过什么稳定接口关联模型 Trace 与资源发布记录？",
+      "expected_answer": "Nacos 提供资源身份、精确版本、标签解析、发布状态与端点信息，Context Compiler 决定如何装配进模型调用；二者通过 Context Manifest 建立稳定接口记录 Namespace、类型、名称、版本、摘要与端点。",
+      "expected_doc_names": ["10-aliyun-ai-asset-management.md"]
+    },
+    {
+      "id": "large-48",
+      "query": "In Google Engineering Practices, what is the right size for a Small CL and what are horizontal vs vertical splitting?",
+      "expected_answer": "The right size for a CL is one self-contained change addressing just one thing with related test code; CLs can be split horizontally by layers or vertically into smaller full-stack independent sub-features.",
+      "expected_doc_names": ["11-google-engineering-code-review-practices.md"]
+    },
+    {
+      "id": "large-49",
+      "query": "According to Google Code Review Guidelines, what qualifies as an emergency CL and what should reviewers prioritize during an emergency?",
+      "expected_answer": "An emergency CL is a small change that prevents a major launch rollback, fixes a severe production bug, handles a pressing legal issue, or closes a major security hole; reviewers should prioritize speed of the entire review and correctness over everything else.",
+      "expected_doc_names": ["11-google-engineering-code-review-practices.md"]
+    },
+    {
+      "id": "large-50",
+      "query": "In Google Engineering Practices, what makes a code comment useful in a code review and what are the exceptions?",
+      "expected_answer": "Comments are useful when they explain why some code exists rather than what it is doing; exceptions include regular expressions and complex algorithms which benefit from comments explaining what they do.",
+      "expected_doc_names": ["11-google-engineering-code-review-practices.md"]
+    },
+    {
+      "id": "large-51",
+      "query": "Agentic Application 中 Context 与 State 的边界区别是什么？Event Log 如何保障同一任务内部的状态顺序性？",
+      "expected_answer": "Context 是单次模型调用级且持续重建不作事实来源，State 是任务级需强一致持久化；Event Log 按任务、会话或业务对象边界只追加记录不可改写事件，保证同一任务内部先后顺序。",
+      "expected_doc_names": [
+        "03-aliyun-agent-reference-architecture.md",
+        "05-aliyun-agent-state-memory-storage.md"
+      ]
+    },
+    {
+      "id": "large-52",
+      "query": "MCP Server 进入资源中心的三种方式是什么？MCP Gateway 接收到请求后按哪四步完成准入？",
+      "expected_answer": "三种方式包括框架 SDK 自动注册、已有 HTTP/RPC API 转换、导入外部公共市场并补充治理信息；MCP Gateway 按认证、协议校验、授权、转发四步准入。",
+      "expected_doc_names": [
+        "06-aliyun-ai-gateway-traffic-governance.md",
+        "10-aliyun-ai-asset-management.md"
+      ]
+    },
+    {
+      "id": "large-53",
+      "query": "Agent 审计最小证据链包含哪四个方面？Agent 身份安全管控中 Token Vault 如何实现无密钥开发？",
+      "expected_answer": "最小证据链包含主体与范围、意图与授权、执行事实、结果与证据；Token Vault 由 KMS 加密集中托管敏感凭据，Agent 运行时按 Agent ID 与用户授权获取短期令牌实现无密钥开发。",
+      "expected_doc_names": [
+        "08-aliyun-agent-observability.md",
+        "09-aliyun-agent-security.md"
+      ]
+    },
+    {
+      "id": "large-54",
+      "query": "阿里巴巴 Java 开发手册对核心模块单元测试覆盖率的要求以及 Google Code Review 对 Small CLs 粒度的要求分别是什么？",
+      "expected_answer": "阿里巴巴 Java 手册要求单测语句覆盖率 70%、核心模块语句和分支覆盖率 100%；Google Code Review 要求 Small CLs 是一个自包含变更，只解决一件事并包含对应测试代码。",
+      "expected_doc_names": [
+        "01-alibaba-java-coding-guidelines-huangshan.pdf",
+        "11-google-engineering-code-review-practices.md"
+      ]
+    }
+  ]
+}

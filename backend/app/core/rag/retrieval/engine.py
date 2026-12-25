@@ -135,7 +135,10 @@ class RetrievalEngine:
             enabled = kb_configs[cand.hit.kb_id].rerank_enabled if req.rerank is None else req.rerank
             if enabled:
                 rerank_indices.append(idx)
-                rerank_docs.append(cand.hit.content)
+                rerank_text = (
+                    f"{cand.hit.heading_path}\n{cand.hit.content}" if cand.hit.heading_path else cand.hit.content
+                )
+                rerank_docs.append(rerank_text)
 
         if rerank_docs:
             rerank_query = queries[0]

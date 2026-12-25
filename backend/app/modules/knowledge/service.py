@@ -198,6 +198,7 @@ class KnowledgeService:
         mime_type: str,
         content: bytes,
         overwrite: bool = False,
+        publish_event: bool = True,
     ) -> DocumentSchema:
         # 1. 校验文件体积、支持格式与目标知识库可见性
         if len(content) > MAX_UPLOAD_BYTES:
@@ -260,11 +261,12 @@ class KnowledgeService:
                     ),
                 )
 
-        # 4. 投递异步文档入库事件到消息队列
-        await self._mq.publish(
-            TOPIC_DOC_INGEST,
-            DocIngestEvent(tenant_id=tenant_id, kb_id=kb_id, doc_id=doc_id, version=next_version),
-        )
+        # 4. 按需投递异步文档入库事件到消息队列（同步入库场景可跳过避免重复解析）
+        if publish_event:
+            await self._mq.publish(
+                TOPIC_DOC_INGEST,
+                DocIngestEvent(tenant_id=tenant_id, kb_id=kb_id, doc_id=doc_id, version=next_version),
+            )
         return to_document_schema(doc, deduplicated=False)
 
     async def ingest_document(self, tenant_id: int, kb_id: int, doc_id: int, expected_version: int) -> None:
@@ -291,9 +293,12 @@ class KnowledgeService:
                 chunk_overlap=kb.chunk_overlap,
             )
 
-            # 4. 状态推进至 embedding，批量计算子分片语义向量
+            # 4. 状态推进至 embedding，融合章节标题路径与正文批量计算子分片语义向量
             await self._set_doc_status(tenant_id, doc_id, "embedding")
-            child_texts = [c.content for c in chunking.children]
+            child_texts = [
+                f"{c.heading_path}\n{c.content}" if c.heading_path else c.content
+                for c in chunking.children
+            ]
             embeddings = await providers.embedding.embed(child_texts, is_query=False) if child_texts else []
 
             # 5. 构造父子分片 ORM 对象并在单事务内替换旧分片并发布为 ready
@@ -348,7 +353,7 @@ class KnowledgeService:
                             embedding=embeddings[c_idx],
                             token_count=c_node.token_count,
                         ),
-                        search_text(c_node.content),
+                        search_text(child_texts[c_idx]),
                     )
                 )
 
