@@ -19,7 +19,8 @@ def expand_and_merge_parents(
     for cand in selected:
         pid = cand.hit.parent_chunk_id or cand.hit.chunk_id
         parent = parents_by_id.get(pid)
-        if parent is None:
+        if parent is None or (cand.hit.content and cand.hit.content not in parent.content):
+            # 若子分片已在线修正且内容不再属于原父块，则直接返回最新修订后的子分片正文
             parent = ParentChunkRecord(
                 chunk_id=cand.hit.chunk_id,
                 kb_id=cand.hit.kb_id,

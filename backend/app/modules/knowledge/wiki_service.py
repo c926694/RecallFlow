@@ -181,6 +181,9 @@ class WikiService:
                 page.source_doc_ids = list(req.source_doc_ids)
             page.outbound_links = extract_wiki_links(page.content)
             page.updated_by = user_id
+            page_id = page.id
+            rev_title = page.title
+            rev_content = page.content
 
             affected = await self._repo.update_wiki_page_with_version(session, page, req.expected_version)
             if affected == 0:
@@ -192,15 +195,16 @@ class WikiService:
                     id=next_id(),
                     tenant_id=tenant_id,
                     kb_id=kb_id,
-                    page_id=page.id,
+                    page_id=page_id,
                     version=new_version,
-                    title=page.title,
-                    content=page.content,
+                    title=rev_title,
+                    content=rev_content,
                     change_summary=req.change_summary or "更新页面",
                     editor_id=user_id,
                     editor_name=editor_name,
                 ),
             )
+            session.expire_all()
             saved = await self._repo.find_wiki_page_by_slug(session, tenant_id, kb_id, norm_slug)
         return to_wiki_page_schema(saved)
 

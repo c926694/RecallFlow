@@ -204,7 +204,7 @@ class SQLRepository:
     # 删除知识库记录
     async def delete_kb(self, session: AsyncSession, tenant_id: int, kb_id: int) -> int:
         stmt = delete(KnowledgeBase).where(KnowledgeBase.tenant_id == tenant_id, KnowledgeBase.id == kb_id)
-        res = await session.execute(stmt)
+        res = await session.execute(stmt.execution_options(synchronize_session=False))
         return int(res.rowcount or 0)
 
     # 统计各知识库的文档数量
@@ -291,13 +291,13 @@ class SQLRepository:
         values = dict(values)
         values["updated_at"] = datetime.now(timezone.utc)
         stmt = update(Document).where(Document.tenant_id == tenant_id, Document.id == doc_id).values(**values)
-        res = await session.execute(stmt)
+        res = await session.execute(stmt.execution_options(synchronize_session=False))
         return int(res.rowcount or 0)
 
     # 删除文档记录
     async def delete_doc(self, session: AsyncSession, tenant_id: int, doc_id: int) -> int:
         stmt = delete(Document).where(Document.tenant_id == tenant_id, Document.id == doc_id)
-        res = await session.execute(stmt)
+        res = await session.execute(stmt.execution_options(synchronize_session=False))
         return int(res.rowcount or 0)
 
     # 删除知识库下全部文档记录
@@ -314,7 +314,7 @@ class SQLRepository:
     # 删除指定文档的全部旧分片
     async def delete_chunks_by_doc(self, session: AsyncSession, tenant_id: int, doc_id: int) -> int:
         stmt = delete(DocumentChunk).where(DocumentChunk.tenant_id == tenant_id, DocumentChunk.doc_id == doc_id)
-        res = await session.execute(stmt)
+        res = await session.execute(stmt.execution_options(synchronize_session=False))
         return int(res.rowcount or 0)
 
     # 删除指定父分片下的全部子分片
@@ -322,7 +322,7 @@ class SQLRepository:
         stmt = delete(DocumentChunk).where(
             DocumentChunk.tenant_id == tenant_id, DocumentChunk.parent_chunk_id == parent_id
         )
-        res = await session.execute(stmt)
+        res = await session.execute(stmt.execution_options(synchronize_session=False))
         return int(res.rowcount or 0)
 
     # 删除知识库下全部分片
@@ -540,7 +540,7 @@ class SQLRepository:
                 updated_at=datetime.now(timezone.utc),
             )
         )
-        res = await session.execute(stmt)
+        res = await session.execute(stmt.execution_options(synchronize_session=False))
         return int(res.rowcount or 0)
 
     # 按 slug 查询 Wiki 页面
@@ -576,7 +576,7 @@ class SQLRepository:
     # 删除 Wiki 页面
     async def delete_wiki_page(self, session: AsyncSession, tenant_id: int, kb_id: int, slug: str) -> int:
         stmt = delete(WikiPage).where(WikiPage.tenant_id == tenant_id, WikiPage.kb_id == kb_id, WikiPage.slug == slug)
-        res = await session.execute(stmt)
+        res = await session.execute(stmt.execution_options(synchronize_session=False))
         return int(res.rowcount or 0)
 
     # 插入 Wiki 版本快照
@@ -633,7 +633,7 @@ class SQLRepository:
             .where(WikiIssue.tenant_id == tenant_id, WikiIssue.kb_id == kb_id, WikiIssue.id == issue_id)
             .values(status="resolved", resolution_note=note, updated_at=datetime.now(timezone.utc))
         )
-        res = await session.execute(stmt)
+        res = await session.execute(stmt.execution_options(synchronize_session=False))
         return int(res.rowcount or 0)
 
     # 清理知识库下未关闭的自动巡检问题单
