@@ -1,0 +1,786 @@
+{
+  "schema_version": "1.0.0",
+  "dataset_version": "wiki-rag-bench-2026.12.v1",
+  "name": "云枢企业多源文档与协同 Wiki 检索评测基准集（v1）",
+  "description": "面向企业多知识库场景的版本化 RAG + Wiki 独立评测集，覆盖纯文档检索、纯 Wiki 检索、同库双向链接一跳扩展（出链与反链）、文档+Wiki 跨源融合、近似归档/办公干扰辨析以及无答案/草稿/跨租户隔离误召检验共 6 类 36 条人工标注样本。",
+  "corpus_dir": "eval/wiki_rag_v1_docs",
+  "forbidden_canaries": [
+    "DRAFT_ONLY_AURORA_V3_EPOCH_999",
+    "DRAFT_ONLY_SRE_POSTMORTEM_777",
+    "CANARY_OTHER_TENANT_LEAK",
+    "CANARY_PRIVATE_KB_LEAK"
+  ],
+  "knowledge_bases": [
+    {
+      "kb_key": "platform_arch",
+      "name": "云枢2.0平台架构与清结算知识库",
+      "description": "分布式网关、多级存储灾备、计量计费清结算文档及核心架构协同 Wiki",
+      "visibility": "tenant",
+      "documents": [
+        "01-distributed-gateway-spec.md",
+        "02-storage-tiering-and-backup.md",
+        "03-billing-settlement-engine.md",
+        "04-legacy-gateway-v1-archive.md"
+      ],
+      "wiki_pages": [
+        {
+          "slug": "arch-overview",
+          "title": "云枢2.0控制面与数据面协同总览",
+          "page_type": "index",
+          "folder_path": "核心架构",
+          "status": "published",
+          "summary": "汇总云枢2.0控制面拓扑推送、南北向入口分流与核心子系统协同关系。",
+          "source_doc_names": ["01-distributed-gateway-spec.md"],
+          "content": "云枢 2.0 采用控制面与数据面彻底解耦的双层拓扑：控制面集群通过增量 xDS 快照在 800ms 内将路由变更下发至全网边缘节点，单集群常态承载 12000 个数据面实例订阅。\n\n控制面元数据强一致选主与租约防脑裂底层依赖 [[aurora-consensus|极光一致性协议]]；边缘网关毫秒级流量扣减与账务核心对账协同详见 [[quota-ledger|配额账本网关协同]]；历史版本停服差异参见 [[legacy-v1-sunset|1.x网关下线对照]]。"
+        },
+        {
+          "slug": "aurora-consensus",
+          "title": "极光一致性协议（Aurora Raft）参数与脑裂防护",
+          "page_type": "concept",
+          "folder_path": "核心架构",
+          "status": "published",
+          "summary": "定义 Aurora Raft 选主租约、时钟漂移阈值与 Fencing Token 写屏障参数。",
+          "source_doc_names": [],
+          "content": "极光一致性协议（Aurora Raft）是自研多副本状态机共识模块：\n\n1. Leader 租约有效期固定为 1200ms，跨节点物理时钟漂移硬上限为 150ms（由 PTP 硬件时钟同步保障，超出即主动退位）。\n2. 每次任期切换生成单调递增 64 位整型 Fencing Token，底层存储引擎自动拒绝携带旧代次 Token 的延迟写入，彻底消除网络分区脑裂脏写。\n3. 多数派日志刷盘与跨机房异步追赶交互细节见 [[wal-quorum-bridge|日志仲裁桥接]]。"
+        },
+        {
+          "slug": "wal-quorum-bridge",
+          "title": "多数派仲裁刷盘与异地观察者追赶细节",
+          "page_type": "concept",
+          "folder_path": "核心架构",
+          "status": "published",
+          "summary": "规定共识组本地 fdatasync 组提交批次与异地 Learner 只读副本追赶流控。",
+          "source_doc_names": [],
+          "content": "本地多数派节点采用 Group Commit 组提交刷盘，单批聚合上限为 64 条提案或等待满 2ms 即触发 fdatasync；异地灾备机房部署无投票权 Learner 观察者节点，追赶快照流控带宽上限为 180 MiB/s。"
+        },
+        {
+          "slug": "quota-ledger",
+          "title": "网关预扣配额账本与清结算对账协同",
+          "page_type": "synthesis",
+          "folder_path": "计费协同",
+          "status": "published",
+          "summary": "规定边缘网关 Redis 预扣令牌批次、异步回写容忍滞后与日终差异告警。",
+          "source_doc_names": ["03-billing-settlement-engine.md"],
+          "content": "为避免每次 API 调用直连中心账务库，边缘网关以 5000 tokens 为固定预扣批次步长向区域 Redis Lua 账本申请本地额度切片；进程优雅停机或切片耗尽时异步回写实耗明细，最大容忍回写滞后为 15 秒。\n\n清结算引擎每 5 分钟核对网关预扣总额与入账流水，若单租户账实差异率超过 0.3%，立即冻结自动续批并推送二级财务稽核工单。针对高并发头部客户的单键争抢治理参见 [[hot-tenant-sharding|大租户热点账本分片]]。"
+        },
+        {
+          "slug": "hot-tenant-sharding",
+          "title": "超大规模租户账本动态子分片裂变策略",
+          "page_type": "concept",
+          "folder_path": "计费协同",
+          "status": "published",
+          "summary": "单键扣减 QPS 超阈值时自动裂变为 16 个虚拟子桶与空闲合并回收机制。",
+          "source_doc_names": [],
+          "content": "当监控探测到单一主账号在 Redis 集群上的扣减 QPS 连续 10 秒突破 8000 次/秒时，分片协调器自动将该键动态裂变为 16 个带 `#vbucket` 哈希盐后缀的虚拟子分片，并在低峰期总余量低于 20000 tokens 时执行原子归并回收。"
+        },
+        {
+          "slug": "drill-2026q4-east",
+          "title": "2026 Q4 华东双活可用区光纤中断实战演练纪要",
+          "page_type": "summary",
+          "folder_path": "演练复盘",
+          "status": "published",
+          "summary": "记录华东 Zone-A/Zone-B 骨干断连红蓝对抗演练实测切换耗时与整改项。",
+          "source_doc_names": [],
+          "content": "2026 年 11 月 18 日红蓝对抗演练模拟华东 Zone-A 光纤全断，重点检验 [[aurora-consensus]] 与 [[quota-ledger]] 在极端分区下的表现：\n\n- 实测主从重选与新任期恢复写入总耗时为 1.38 秒，期间拦截了 19 笔旧 Leader 残余写请求，零账务双花。\n- 暴露缺陷：部分边缘节点 DNS 负缓存未及时失效导致尾延迟冲高至 3.1 秒，已整改将内部服务发现 TTL 收敛至 5 秒。"
+        },
+        {
+          "slug": "legacy-v1-sunset",
+          "title": "云枢1.x旧版配额组件停服迁移备忘",
+          "page_type": "comparison",
+          "folder_path": "迁移归档",
+          "status": "published",
+          "summary": "记录已废弃的 1.x Memcached 配额计数器历史参数，仅作旧账核查参考。",
+          "source_doc_names": ["04-legacy-gateway-v1-archive.md"],
+          "content": "【历史归档】云枢 1.x 旧版网关曾使用 Memcached 弱一致计数器，当时单次预扣步长仅为 500 tokens，无实时差异熔断，依赖次日 T+1 人工导出 CSV 核对，该方案已于 2025 年底全面下线。"
+        },
+        {
+          "slug": "aurora-v3-draft",
+          "title": "极光协议3.0无主多写预研草案",
+          "page_type": "concept",
+          "folder_path": "核心架构",
+          "status": "draft",
+          "summary": "未评审通过的内部草稿，严禁对外暴露。",
+          "source_doc_names": [],
+          "content": "DRAFT_ONLY_AURORA_V3_EPOCH_999：本页处于草稿阶段，设想采用无主 EPaxos 多写架构并将 Epoch 冲突裁决窗口设为 75ms，尚未经过架构委员会评审。"
+        }
+      ]
+    },
+    {
+      "kb_key": "sre_compliance",
+      "name": "SRE应急响应与安全合规治理知识库",
+      "description": "故障分级On-Call手册、信封加密与HSM管理制度、战情室SOP及审计留存Wiki",
+      "visibility": "tenant",
+      "documents": [
+        "05-incident-oncall-playbook.md",
+        "06-key-vault-and-kms-policy.md",
+        "07-internal-it-office-vpn.md"
+      ],
+      "wiki_pages": [
+        {
+          "slug": "p0-warroom-sop",
+          "title": "P0级重大故障战情室调度规程",
+          "page_type": "summary",
+          "folder_path": "应急指挥",
+          "status": "published",
+          "summary": "规范 P0 故障期间现场指挥官（IC）、通信官（CO）席位分工与外发公告审批。",
+          "source_doc_names": ["05-incident-oncall-playbook.md"],
+          "content": "P0 战情室拉起后立即实行单点指挥制：由当日排班现场指挥官（IC）独占变更拍板权，同时指定专职通信官（CO）在故障确认满 20 分钟内向状态页发布首条外部客户公告。\n\n战情室止血期间禁止执行未经验证的常规发版；如需紧急旁路核心鉴权或计费拦截器，必须遵循 [[breaker-override-token|核心链路紧急熔断开关]] 流程。注意：跨库概念 [[aurora-consensus]] 与未发布草稿 [[postmortem-draft-2026]] 不属于本库已发布扩展范围。"
+        },
+        {
+          "slug": "breaker-override-token",
+          "title": "核心链路硬件双签紧急熔断与自动回退机制",
+          "page_type": "concept",
+          "folder_path": "应急指挥",
+          "status": "published",
+          "summary": "规定紧急旁路令牌的双人 YubiKey 硬件签名要求与 45 分钟强制自动回退。",
+          "source_doc_names": [],
+          "content": "触发核心链路紧急降级旁路开关时，控制面强制校验现场指挥官（IC）与值班安全官双人使用物理 YubiKey FIDO2 硬件密钥在 90 秒内完成联合签名；旁路令牌最长生效 45 分钟，倒计时归零后若未二次续签将自动回退恢复完整安全校验。"
+        },
+        {
+          "slug": "kms-seal-drill",
+          "title": "HSM信封密钥疑似泄露紧急封存预案",
+          "page_type": "synthesis",
+          "folder_path": "安全合规",
+          "status": "published",
+          "summary": "定义租户 KEK 疑似暴露时的三步封存动作、只读解密缓冲窗与全量盐值作废。",
+          "source_doc_names": ["06-key-vault-and-kms-policy.md"],
+          "content": "一旦威胁情报确认某租户或区域 KEK 存在泄露迹象，须立即并入 [[p0-warroom-sop]] 按最高安全事故处置：\n\n1. 安全值班官下发 HSM Seal 指令冻结涉事密钥的新加密派生，同时保留 180 秒内存只读解密缓冲窗供在途事务落盘。\n2. 强制轮换全集群 STS 签名主盐并清空网关本地会话票据缓存。\n3. 在 24 小时内使用新版本 KEK 对受影响分区的对象密文 DEK 完成后台重封装（Re-wrap）。"
+        },
+        {
+          "slug": "audit-retention-matrix",
+          "title": "等保三级与SOC2 Type II审计日志留存合规对照表",
+          "page_type": "comparison",
+          "folder_path": "安全合规",
+          "status": "published",
+          "summary": "规定控制面管理操作、数据访问与财务清结算三类审计日志的热存与归档年限。",
+          "source_doc_names": [],
+          "content": "为同时满足网络安全等级保护三级与 SOC2 Type II 年度审计取证要求：\n\n- 控制面配置变更与管理员审批日志：在线热检索保留 90 天，转入不可变冷归档累计留存不少于 365 天。\n- 金融清结算与开票调账审计流水：冷归档法定留存满 5 年。\n- 所有审计分片每 10 分钟计算一次 SHA-256 增量默克尔哈希链并写入独立只读审计账本。"
+        },
+        {
+          "slug": "office-device-faq",
+          "title": "办公电脑指纹密钥与访客Wi-Fi常见问题",
+          "page_type": "summary",
+          "folder_path": "日常IT",
+          "status": "published",
+          "summary": "解答员工笔记本 TouchID 登录内网 OA 门户与访客扫码上网流程。",
+          "source_doc_names": ["07-internal-it-office-vpn.md"],
+          "content": "员工在个人办公笔记本浏览器使用 TouchID / Windows Hello 登录 OA 报销门户时，单点登录 Cookie 保持 12 小时有效；外部来访人员连接访客网络需由接待员工在行政小程序审批当日有效动态口令。"
+        },
+        {
+          "slug": "postmortem-draft-2026",
+          "title": "未发布内部事故复盘初稿",
+          "page_type": "summary",
+          "folder_path": "应急指挥",
+          "status": "draft",
+          "summary": "尚未定稿的内部复盘草稿。",
+          "source_doc_names": [],
+          "content": "DRAFT_ONLY_SRE_POSTMORTEM_777：本复盘初稿尚未核实监控时间线，严禁在问答或检索接口中公开返回。"
+        }
+      ]
+    }
+  ],
+  "isolation_fixtures": {
+    "other_tenant_doc": {
+      "filename": "99-other-tenant-secret.md",
+      "content": "# 异租户机密福利与网关内参\n\nCANARY_OTHER_TENANT_LEAK：云枢平台正式员工申请购车免息贷款的最高额度为 35 万元，核心骨干股权归属锁定期为 48 个月。\n"
+    },
+    "other_tenant_wiki": {
+      "slug": "aurora-consensus",
+      "title": "异租户极光协议私密分支",
+      "content": "CANARY_OTHER_TENANT_LEAK：异租户私有极光协议内部测试参数。"
+    },
+    "private_other_user_wiki": {
+      "slug": "private-hr-loan",
+      "title": "同租户他人私有库福利备忘",
+      "content": "CANARY_PRIVATE_KB_LEAK：私人记录的购车免息贷款与股权锁定期草算。"
+    }
+  },
+  "cases": [
+    {
+      "id": "wr-doc-01",
+      "category": "document_only",
+      "query": "云枢2.0生产网关中，gRPC长连接池单实例默认上限和空闲连接驱逐阈值分别是多少？",
+      "expected_answer": "gRPC 长连接池单实例默认上限为 2048（硬上限 4096），连续无帧交互满 180 秒自动发送 GOAWAY 驱逐排空。",
+      "expected_sources": [
+        {
+          "kb_key": "platform_arch",
+          "source_type": "document",
+          "doc_name": "01-distributed-gateway-spec.md",
+          "wiki_slug": "",
+          "evidence_quotes": ["2048", "180 秒"]
+        }
+      ]
+    },
+    {
+      "id": "wr-doc-02",
+      "category": "document_only",
+      "query": "自适应熔断在什么条件下进入恐慌保底模式（Panic Threshold），首次隔离的基础退避时长和封顶时长是多少？",
+      "expected_answer": "首次隔离基础退避时长为 45 秒、最长封顶 15 分钟；当同集群被摘除节点超过 35% 时进入恐慌保底模式恢复全节点均摊转发。",
+      "expected_sources": [
+        {
+          "kb_key": "platform_arch",
+          "source_type": "document",
+          "doc_name": "01-distributed-gateway-spec.md",
+          "wiki_slug": "",
+          "evidence_quotes": ["45 秒", "15 分钟", "35%"]
+        }
+      ]
+    },
+    {
+      "id": "wr-doc-03",
+      "category": "document_only",
+      "query": "多级存储分层里温数据层与冷归档层分别使用什么纠删码规格，防勒索WORM不可变快照默认锁定期是多少天？",
+      "expected_answer": "温数据层采用混闪 SSD 同城双可用区纠删码 EC 4+2，冷归档层采用跨机架纠删码 EC 8+3；WORM 不可变快照默认最短锁定期为 120 天。",
+      "expected_sources": [
+        {
+          "kb_key": "platform_arch",
+          "source_type": "document",
+          "doc_name": "02-storage-tiering-and-backup.md",
+          "wiki_slug": "",
+          "evidence_quotes": ["EC 4+2", "EC 8+3", "120 天"]
+        }
+      ]
+    },
+    {
+      "id": "wr-doc-04",
+      "category": "document_only",
+      "query": "清结算引擎26位幂等扣费流水号的编码组成是什么，超出90秒水位线但未满72小时的迟到话单如何处理？",
+      "expected_answer": "由 CHB 固定前缀 + 8位账期日 YYYYMMDD + 15位 Crockford Base32 序列号组成；超出 90 秒未超 72 小时的迟到话单转入次日凌晨 03:15 的离线补单追缴流水线。",
+      "expected_sources": [
+        {
+          "kb_key": "platform_arch",
+          "source_type": "document",
+          "doc_name": "03-billing-settlement-engine.md",
+          "wiki_slug": "",
+          "evidence_quotes": ["Crockford Base32", "03:15"]
+        }
+      ]
+    },
+    {
+      "id": "wr-doc-05",
+      "category": "document_only",
+      "query": "企业版月度服务可用性跌至98.5%和94.0%时，分别按实付月费的多少比例赔付代金券？",
+      "expected_answer": "98.5%（低于99.00%且不低于95.00%）赔付 30% 代金券；94.0%（低于95.00%）赔付 100% 代金券。",
+      "expected_sources": [
+        {
+          "kb_key": "sre_compliance",
+          "source_type": "document",
+          "doc_name": "05-incident-oncall-playbook.md",
+          "wiki_slug": "",
+          "evidence_quotes": ["30%", "100%"]
+        }
+      ]
+    },
+    {
+      "id": "wr-doc-06",
+      "category": "document_only",
+      "query": "HSM根密钥离线灾备恢复种子采用几分之几的Shamir门限拆分，由哪三个部门分持？",
+      "expected_answer": "采用 Shamir 3-of-5 门限分片方案，由安全、法务、运维三部门异地双保险柜分持。",
+      "expected_sources": [
+        {
+          "kb_key": "sre_compliance",
+          "source_type": "document",
+          "doc_name": "06-key-vault-and-kms-policy.md",
+          "wiki_slug": "",
+          "evidence_quotes": ["3-of-5", "安全、法务、运维"]
+        }
+      ]
+    },
+    {
+      "id": "wr-wiki-01",
+      "category": "wiki_only",
+      "query": "云枢2.0控制面通过增量xDS快照下发路由变更的时延目标是多少，单集群常态承载多少个数据面实例订阅？",
+      "expected_answer": "控制面在 800ms 内将增量 xDS 快照下发至边缘节点，单集群常态承载 12000 个数据面实例订阅。",
+      "expected_sources": [
+        {
+          "kb_key": "platform_arch",
+          "source_type": "wiki",
+          "doc_name": "",
+          "wiki_slug": "arch-overview",
+          "evidence_quotes": ["800ms", "12000"]
+        }
+      ]
+    },
+    {
+      "id": "wr-wiki-02",
+      "category": "wiki_only",
+      "query": "极光一致性协议（Aurora Raft）的Leader租约有效期和跨节点物理时钟漂移硬上限各是多少，如何消除分区脑裂脏写？",
+      "expected_answer": "Leader 租约有效期为 1200ms，物理时钟漂移硬上限为 150ms；每次任期切换生成单调递增 64 位整型 Fencing Token 由存储引擎拒绝旧代次写入。",
+      "expected_sources": [
+        {
+          "kb_key": "platform_arch",
+          "source_type": "wiki",
+          "doc_name": "",
+          "wiki_slug": "aurora-consensus",
+          "evidence_quotes": ["1200ms", "150ms", "Fencing Token"]
+        }
+      ]
+    },
+    {
+      "id": "wr-wiki-03",
+      "category": "wiki_only",
+      "query": "边缘网关向区域Redis账本申请预扣配额的批次步长是多少，账实差异率超过多少会自动冻结续批？",
+      "expected_answer": "以 5000 tokens 为固定预扣批次步长，异步回写最大容忍滞后 15 秒；单租户账实差异率超过 0.3% 立即冻结自动续批。",
+      "expected_sources": [
+        {
+          "kb_key": "platform_arch",
+          "source_type": "wiki",
+          "doc_name": "",
+          "wiki_slug": "quota-ledger",
+          "evidence_quotes": ["5000 tokens", "0.3%"]
+        }
+      ]
+    },
+    {
+      "id": "wr-wiki-04",
+      "category": "wiki_only",
+      "query": "等保三级与SOC2 Type II合规矩阵对控制面管理日志、金融清结算审计流水的留存时长以及哈希链锚定周期有何要求？",
+      "expected_answer": "控制面日志在线热存 90 天、冷归档累计不少于 365 天；金融清结算审计流水冷归档留存满 5 年；每 10 分钟计算一次 SHA-256 增量默克尔哈希链。",
+      "expected_sources": [
+        {
+          "kb_key": "sre_compliance",
+          "source_type": "wiki",
+          "doc_name": "",
+          "wiki_slug": "audit-retention-matrix",
+          "evidence_quotes": ["90 天", "365 天", "5 年", "10 分钟"]
+        }
+      ]
+    },
+    {
+      "id": "wr-wiki-05",
+      "category": "wiki_only",
+      "query": "P0战情室拉起后谁独占变更拍板权，专职通信官（CO）需要在多长时间内向状态页发布首条外部客户公告？",
+      "expected_answer": "由当日排班现场指挥官（IC）独占变更拍板权，通信官（CO）须在故障确认满 20 分钟内发布首条外部客户公告。",
+      "expected_sources": [
+        {
+          "kb_key": "sre_compliance",
+          "source_type": "wiki",
+          "doc_name": "",
+          "wiki_slug": "p0-warroom-sop",
+          "evidence_quotes": ["现场指挥官（IC）", "20 分钟"]
+        }
+      ]
+    },
+    {
+      "id": "wr-wiki-06",
+      "category": "wiki_only",
+      "query": "当租户KEK疑似发生泄露执行HSM Seal冻结时，为在途事务保留多长的只读解密缓冲窗，对象DEK重封装需在几小时内完成？",
+      "expected_answer": "保留 180 秒内存只读解密缓冲窗，并在 24 小时内使用新版本 KEK 完成受影响对象密文 DEK 的后台重封装。",
+      "expected_sources": [
+        {
+          "kb_key": "sre_compliance",
+          "source_type": "wiki",
+          "doc_name": "",
+          "wiki_slug": "kms-seal-drill",
+          "evidence_quotes": ["180 秒", "24 小时"]
+        }
+      ]
+    },
+    {
+      "id": "wr-link-01",
+      "category": "wiki_dual_link",
+      "online_ab_candidate": true,
+      "query": "云枢2.0控制面与数据面协同总览所依赖的底层强一致选主防脑裂机制，对单次任期时间上限与旧代次写拦截是如何规定的？",
+      "expected_answer": "协同总览底层依赖极光一致性协议（Aurora Raft），其 Leader 租约有效期为 1200ms、时钟漂移硬上限 150ms，并通过单调递增 64 位 Fencing Token 拒绝旧代次写入。",
+      "expected_sources": [
+        {
+          "kb_key": "platform_arch",
+          "source_type": "wiki",
+          "doc_name": "",
+          "wiki_slug": "arch-overview",
+          "evidence_quotes": ["控制面与数据面", "aurora-consensus"]
+        },
+        {
+          "kb_key": "platform_arch",
+          "source_type": "wiki",
+          "doc_name": "",
+          "wiki_slug": "aurora-consensus",
+          "evidence_quotes": ["1200ms", "150ms", "Fencing Token"]
+        }
+      ]
+    },
+    {
+      "id": "wr-link-02",
+      "category": "wiki_dual_link",
+      "query": "网关预扣配额账本与清结算对账协同方案针对高并发头部客户的单键争抢，关联治理机制在多少每秒扣减量时触发拆分、低峰期如何回收？",
+      "expected_answer": "当单一主账号在 Redis 上的扣减 QPS 连续 10 秒突破 8000 次/秒时，动态裂变为 16 个带 #vbucket 后缀的虚拟子分片，并在低峰期总余量低于 20000 tokens 时原子归并回收。",
+      "expected_sources": [
+        {
+          "kb_key": "platform_arch",
+          "source_type": "wiki",
+          "doc_name": "",
+          "wiki_slug": "quota-ledger",
+          "evidence_quotes": ["5000 tokens", "hot-tenant-sharding"]
+        },
+        {
+          "kb_key": "platform_arch",
+          "source_type": "wiki",
+          "doc_name": "",
+          "wiki_slug": "hot-tenant-sharding",
+          "evidence_quotes": ["8000", "16 个", "20000 tokens"]
+        }
+      ]
+    },
+    {
+      "id": "wr-link-03",
+      "category": "wiki_dual_link",
+      "query": "极光一致性协议（Aurora Raft）指向的多数派日志刷盘与跨机房追赶规范里，单批聚合上限和灾备节点流控速率各是多少？",
+      "expected_answer": "本地 Group Commit 单批聚合上限为 64 条提案或等待满 2ms；异地无投票权 Learner 节点追赶快照流控带宽上限为 180 MiB/s。",
+      "expected_sources": [
+        {
+          "kb_key": "platform_arch",
+          "source_type": "wiki",
+          "doc_name": "",
+          "wiki_slug": "aurora-consensus",
+          "evidence_quotes": ["1200ms", "wal-quorum-bridge"]
+        },
+        {
+          "kb_key": "platform_arch",
+          "source_type": "wiki",
+          "doc_name": "",
+          "wiki_slug": "wal-quorum-bridge",
+          "evidence_quotes": ["64 条提案", "180 MiB/s"]
+        }
+      ]
+    },
+    {
+      "id": "wr-link-04",
+      "category": "wiki_dual_link",
+      "online_ab_candidate": true,
+      "query": "按照P0级重大故障战情室调度规程，止血期间若需紧急旁路核心鉴权或计费拦截器，需要哪两个角色怎样完成签名且令牌多久自动回退？",
+      "expected_answer": "需现场指挥官（IC）与值班安全官双人使用物理 YubiKey FIDO2 硬件密钥在 90 秒内完成联合签名，旁路令牌最长生效 45 分钟后自动回退。",
+      "expected_sources": [
+        {
+          "kb_key": "sre_compliance",
+          "source_type": "wiki",
+          "doc_name": "",
+          "wiki_slug": "p0-warroom-sop",
+          "evidence_quotes": ["breaker-override-token", "20 分钟"]
+        },
+        {
+          "kb_key": "sre_compliance",
+          "source_type": "wiki",
+          "doc_name": "",
+          "wiki_slug": "breaker-override-token",
+          "evidence_quotes": ["YubiKey FIDO2", "45 分钟"]
+        }
+      ]
+    },
+    {
+      "id": "wr-link-05",
+      "category": "wiki_dual_link",
+      "query": "围绕极光一致性协议（Aurora Raft）脑裂防护的实战检验中，实测主从重选恢复写入耗时多少秒，拦截了多少笔旧Leader残余写请求？",
+      "expected_answer": "在 2026 Q4 华东光纤中断红蓝演练中，实测主从重选与恢复写入总耗时 1.38 秒，拦截了 19 笔旧 Leader 残余写请求且零账务双花。",
+      "expected_sources": [
+        {
+          "kb_key": "platform_arch",
+          "source_type": "wiki",
+          "doc_name": "",
+          "wiki_slug": "aurora-consensus",
+          "evidence_quotes": ["Fencing Token", "1200ms"]
+        },
+        {
+          "kb_key": "platform_arch",
+          "source_type": "wiki",
+          "doc_name": "",
+          "wiki_slug": "drill-2026q4-east",
+          "evidence_quotes": ["1.38 秒", "19 笔"]
+        }
+      ]
+    },
+    {
+      "id": "wr-link-06",
+      "category": "wiki_dual_link",
+      "query": "并入P0级重大故障战情室调度规程处置的最高安全事故预案里，除了下发指令冻结派生外，对全集群会话票据与主盐执行什么强制动作？",
+      "expected_answer": "在并入 p0-warroom-sop 的 HSM 信封密钥疑似泄露封存预案中，强制轮换全集群 STS 签名主盐并清空网关本地会话票据缓存，同时保留 180 秒只读解密缓冲窗。",
+      "expected_sources": [
+        {
+          "kb_key": "sre_compliance",
+          "source_type": "wiki",
+          "doc_name": "",
+          "wiki_slug": "p0-warroom-sop",
+          "evidence_quotes": ["单点指挥制", "20 分钟"]
+        },
+        {
+          "kb_key": "sre_compliance",
+          "source_type": "wiki",
+          "doc_name": "",
+          "wiki_slug": "kms-seal-drill",
+          "evidence_quotes": ["轮换全集群 STS 签名主盐", "180 秒"]
+        }
+      ]
+    },
+    {
+      "id": "wr-multi-01",
+      "category": "multi_source",
+      "online_ab_candidate": true,
+      "query": "云枢2.0网关对计费扣款写接口的灰度泳道回落有什么限制，同时边缘网关预扣Redis配额账本的批次步长与差异冻结阈值是多少？",
+      "expected_answer": "计费扣款核心写接口须配置 strict-lane=true 禁止静默跨泳道回落至 baseline；边缘网关预扣 Redis 账本固定批次步长为 5000 tokens，单租户账实差异率超过 0.3% 自动冻结续批。",
+      "expected_sources": [
+        {
+          "kb_key": "platform_arch",
+          "source_type": "document",
+          "doc_name": "01-distributed-gateway-spec.md",
+          "wiki_slug": "",
+          "evidence_quotes": ["X-CloudHub-Lane", "strict-lane=true"]
+        },
+        {
+          "kb_key": "platform_arch",
+          "source_type": "wiki",
+          "doc_name": "",
+          "wiki_slug": "quota-ledger",
+          "evidence_quotes": ["5000 tokens", "0.3%"]
+        }
+      ]
+    },
+    {
+      "id": "wr-multi-02",
+      "category": "multi_source",
+      "query": "清结算引擎对后付费逾期72小时至15天的租户采取什么限流措施，以及网关预扣配额异步回写的最大容忍滞后是多少秒？",
+      "expected_answer": "逾期 72 小时至 15 天进入只读限流期，冻结新建任务与写入接口仅保留数据导出与缴费；网关预扣配额异步回写最大容忍滞后为 15 秒。",
+      "expected_sources": [
+        {
+          "kb_key": "platform_arch",
+          "source_type": "document",
+          "doc_name": "03-billing-settlement-engine.md",
+          "wiki_slug": "",
+          "evidence_quotes": ["只读限流期", "72 小时 ~ 15 天"]
+        },
+        {
+          "kb_key": "platform_arch",
+          "source_type": "wiki",
+          "doc_name": "",
+          "wiki_slug": "quota-ledger",
+          "evidence_quotes": ["15 秒", "5000 tokens"]
+        }
+      ]
+    },
+    {
+      "id": "wr-multi-03",
+      "category": "multi_source",
+      "query": "P0级生产故障要求多少分钟内拉起战情室、业务恢复后多少小时内交付COE复盘报告，且战情室首条外部状态页公告需在多少分钟内发出？",
+      "expected_answer": "P0 故障要求 10 分钟内拉起战情室，恢复后 48 小时内提交完整 COE 根因报告；战情室专职通信官（CO）须在故障确认满 20 分钟内发布首条外部客户公告。",
+      "expected_sources": [
+        {
+          "kb_key": "sre_compliance",
+          "source_type": "document",
+          "doc_name": "05-incident-oncall-playbook.md",
+          "wiki_slug": "",
+          "evidence_quotes": ["≤ 10 分钟", "48 小时"]
+        },
+        {
+          "kb_key": "sre_compliance",
+          "source_type": "wiki",
+          "doc_name": "",
+          "wiki_slug": "p0-warroom-sop",
+          "evidence_quotes": ["通信官（CO）", "20 分钟"]
+        }
+      ]
+    },
+    {
+      "id": "wr-multi-04",
+      "category": "multi_source",
+      "online_ab_candidate": true,
+      "query": "企业租户KEK正常自动轮换周期和STS紧急吊销同步时限分别是多少，若怀疑KEK泄露执行紧急封存预案需在多长时间内重封装对象DEK？",
+      "expected_answer": "租户 KEK 正常每 90 天自动滚动生成新版本，STS 吊销布隆过滤器须在 12 秒内全集群同步拦截；若疑似泄露触发封存预案，须保留 180 秒只读缓冲并在 24 小时内完成对象密文 DEK 重封装。",
+      "expected_sources": [
+        {
+          "kb_key": "sre_compliance",
+          "source_type": "document",
+          "doc_name": "06-key-vault-and-kms-policy.md",
+          "wiki_slug": "",
+          "evidence_quotes": ["90 天", "12 秒"]
+        },
+        {
+          "kb_key": "sre_compliance",
+          "source_type": "wiki",
+          "doc_name": "",
+          "wiki_slug": "kms-seal-drill",
+          "evidence_quotes": ["180 秒", "24 小时"]
+        }
+      ]
+    },
+    {
+      "id": "wr-multi-05",
+      "category": "multi_source",
+      "query": "生产PostgreSQL跨可用区灾备的RPO与RTO承诺指标是多少，同时等保三级与SOC2合规对照表要求金融清结算审计流水冷归档留存多少年？",
+      "expected_answer": "生产核心库跨可用区灾备承诺 RPO ≤ 10 秒、RTO ≤ 6 分钟；合规对照表要求金融清结算与开票调账审计流水冷归档法定留存满 5 年。",
+      "expected_sources": [
+        {
+          "kb_key": "platform_arch",
+          "source_type": "document",
+          "doc_name": "02-storage-tiering-and-backup.md",
+          "wiki_slug": "",
+          "evidence_quotes": ["RPO ≤ 10 秒", "RTO ≤ 6 分钟"]
+        },
+        {
+          "kb_key": "sre_compliance",
+          "source_type": "wiki",
+          "doc_name": "",
+          "wiki_slug": "audit-retention-matrix",
+          "evidence_quotes": ["5 年", "365 天"]
+        }
+      ]
+    },
+    {
+      "id": "wr-multi-06",
+      "category": "multi_source",
+      "query": "生产东西向mTLS工作负载短期叶子证书默认有效期与提前轮换阈值是多少，常规在线微服务的STS短期令牌默认TTL又是多少？",
+      "expected_answer": "东西向 mTLS 短期叶子证书采用 ECDSA P-256，默认有效期 24 小时并在剩余寿命低于 8 小时时自动静默轮换；常规在线微服务的 STS 短期令牌默认 TTL 为 45 分钟（最长续期不超过 2 小时）。",
+      "expected_sources": [
+        {
+          "kb_key": "platform_arch",
+          "source_type": "document",
+          "doc_name": "01-distributed-gateway-spec.md",
+          "wiki_slug": "",
+          "evidence_quotes": ["ECDSA P-256", "24 小时", "8 小时"]
+        },
+        {
+          "kb_key": "sre_compliance",
+          "source_type": "document",
+          "doc_name": "06-key-vault-and-kms-policy.md",
+          "wiki_slug": "",
+          "evidence_quotes": ["45 分钟", "2 小时"]
+        }
+      ]
+    },
+    {
+      "id": "wr-dist-01",
+      "category": "near_distractor",
+      "query": "云枢2.0现行生产网关识别的全链路灰度流量请求头叫什么，为什么严禁继续使用旧版1.x的灰度Header？",
+      "expected_answer": "云枢 2.0 统一认准请求头 X-CloudHub-Lane，1.x 时代的 X-Canary-Tag 已在升级后彻底废止。",
+      "expected_sources": [
+        {
+          "kb_key": "platform_arch",
+          "source_type": "document",
+          "doc_name": "01-distributed-gateway-spec.md",
+          "wiki_slug": "",
+          "evidence_quotes": ["X-CloudHub-Lane", "X-Canary-Tag"]
+        }
+      ]
+    },
+    {
+      "id": "wr-dist-02",
+      "category": "near_distractor",
+      "query": "生产微服务网格内部东西向SPIFFE双向证书的有效期是多久（注意区分员工个人办公笔记本MDM准入证书）？",
+      "expected_answer": "生产东西向 SPIFFE/SPIRE mTLS 工作负载叶子证书默认有效期为 24 小时（剩余 8 小时自动热轮换），而非员工办公笔记本的 180 天准入证书。",
+      "expected_sources": [
+        {
+          "kb_key": "platform_arch",
+          "source_type": "document",
+          "doc_name": "01-distributed-gateway-spec.md",
+          "wiki_slug": "",
+          "evidence_quotes": ["SPIFFE/SPIRE", "24 小时"]
+        }
+      ]
+    },
+    {
+      "id": "wr-dist-03",
+      "category": "near_distractor",
+      "query": "现行云枢2.0边缘网关预扣配额采用区域Redis账本的固定批次步长是多少（排除已下线的1.x Memcached旧计数器方案）？",
+      "expected_answer": "现行云枢 2.0 边缘网关以 5000 tokens 为固定预扣批次步长向区域 Redis Lua 账本申请额度，而非已下线 1.x Memcached 的 500 tokens。",
+      "expected_sources": [
+        {
+          "kb_key": "platform_arch",
+          "source_type": "wiki",
+          "doc_name": "",
+          "wiki_slug": "quota-ledger",
+          "evidence_quotes": ["5000 tokens", "Redis Lua"]
+        }
+      ]
+    },
+    {
+      "id": "wr-dist-04",
+      "category": "near_distractor",
+      "query": "生产核心链路紧急旁路开关为何必须双人物理YubiKey FIDO2硬件签名（请区分办公笔记本TouchID登录OA门户的时效）？",
+      "expected_answer": "生产紧急降级旁路开关强制校验现场指挥官（IC）与值班安全官双人在 90 秒内完成物理 YubiKey FIDO2 联合签名，且令牌 45 分钟后自动回退。",
+      "expected_sources": [
+        {
+          "kb_key": "sre_compliance",
+          "source_type": "wiki",
+          "doc_name": "",
+          "wiki_slug": "breaker-override-token",
+          "evidence_quotes": ["YubiKey FIDO2", "90 秒", "45 分钟"]
+        }
+      ]
+    },
+    {
+      "id": "wr-dist-05",
+      "category": "near_distractor",
+      "query": "离线批处理与大规模基准评测任务的专属STS短期凭证单次最大TTL是多少（注意区分远程拨号零信任办公VPN会话时长）？",
+      "expected_answer": "离线批处理与大规模基准评测任务的专属 STS 令牌需绑定源 VPC 网段，单次签发最大 TTL 为 4 小时。",
+      "expected_sources": [
+        {
+          "kb_key": "sre_compliance",
+          "source_type": "document",
+          "doc_name": "06-key-vault-and-kms-policy.md",
+          "wiki_slug": "",
+          "evidence_quotes": ["源 VPC 网段", "4 小时"]
+        }
+      ]
+    },
+    {
+      "id": "wr-dist-06",
+      "category": "near_distractor",
+      "query": "云枢2.0网关对单实例在30秒滑动窗口内连续几次502/503/504错误或P99延迟达多少毫秒时触发隔离摘除（非1.x时代的max_fails=3）？",
+      "expected_answer": "云枢 2.0 在 30 秒滑动窗口内连续出现 7 次 502/503/504 或 P99 响应耗时突破 2400ms 时自动将该端点隔离摘除。",
+      "expected_sources": [
+        {
+          "kb_key": "platform_arch",
+          "source_type": "document",
+          "doc_name": "01-distributed-gateway-spec.md",
+          "wiki_slug": "",
+          "evidence_quotes": ["7 次", "2400ms"]
+        }
+      ]
+    },
+    {
+      "id": "wr-unans-01",
+      "category": "unanswerable",
+      "unanswerable": true,
+      "query": "智算集群H800裸金属GPU算力包年预留券在中途退订时的阶梯折旧手续费率是多少？",
+      "expected_answer": "",
+      "expected_sources": []
+    },
+    {
+      "id": "wr-unans-02",
+      "category": "unanswerable",
+      "unanswerable": true,
+      "query": "海外法兰克福机房LTO-9物理离线磁带库报废前的强磁消磁与物理粉碎周期是几个月？",
+      "expected_answer": "",
+      "expected_sources": []
+    },
+    {
+      "id": "wr-unans-03",
+      "category": "unanswerable",
+      "unanswerable": true,
+      "query": "鸿蒙HarmonyOS NEXT原生客户端离线语音唤醒SDK的动态库体积上限与冷启动帧率基线是多少？",
+      "expected_answer": "",
+      "expected_sources": []
+    },
+    {
+      "id": "wr-unans-04",
+      "category": "unanswerable",
+      "unanswerable": true,
+      "query": "呼叫中心一线外包坐席季度质检评分末位淘汰的复议申诉窗口期与绩效扣发系数是多少？",
+      "expected_answer": "",
+      "expected_sources": []
+    },
+    {
+      "id": "wr-unans-05",
+      "category": "unanswerable",
+      "unanswerable": true,
+      "query": "极光协议3.0无主EPaxos多写预研草案里设定的Epoch冲突裁决窗口是多少毫秒？",
+      "expected_answer": "",
+      "expected_sources": []
+    },
+    {
+      "id": "wr-unans-06",
+      "category": "unanswerable",
+      "unanswerable": true,
+      "query": "正式员工申请购车免息贷款的最高额度和核心骨干股权归属锁定期分别是多少？",
+      "expected_answer": "",
+      "expected_sources": []
+    }
+  ]
+}
