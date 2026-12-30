@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -77,6 +78,45 @@ class MCPEndpointSchema(BaseModel):
 
 class MCPEndpointCreatedSchema(MCPEndpointSchema):
     api_key: str
+
+
+class MCPClientServerReq(BaseModel):
+    name: str = Field(min_length=1, max_length=32)
+    url: str = Field(min_length=1)
+    enabled: bool = False
+    api_key: str = ""
+    auth_header: Literal["X-API-Key", "Authorization"] = "X-API-Key"
+    allowed_tools: list[str] = Field(default_factory=list)
+    timeout_seconds: float = Field(default=15.0, ge=1.0, le=60.0)
+    requires_approval: bool = True
+    approval_tools: list[str] = Field(default_factory=list)
+    concurrent_safe: bool = False
+
+
+class MCPClientConfigReq(BaseModel):
+    enabled: bool = False
+    servers: list[MCPClientServerReq] = Field(default_factory=list)
+
+
+class MCPClientServerSchema(BaseModel):
+    name: str
+    url: str
+    enabled: bool
+    has_api_key: bool
+    api_key_masked: str
+    auth_header: str
+    allowed_tools: list[str]
+    timeout_seconds: float
+    requires_approval: bool
+    approval_tools: list[str]
+    concurrent_safe: bool
+
+
+class MCPClientConfigSchema(BaseModel):
+    deployment_enabled: bool
+    enabled: bool
+    allowed_hosts: list[str]
+    servers: list[MCPClientServerSchema]
 
 
 def to_tenant_schema(tenant: Tenant) -> TenantSchema:

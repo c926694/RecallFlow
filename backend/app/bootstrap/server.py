@@ -88,6 +88,8 @@ def _build_mcp_server(container: AppContainer, tenant_id: int, owner_user_id: in
 
     async def _search(args: dict[str, Any]) -> dict[str, Any]:
         kbs = _resolve_kbs(args.get("kb_ids"))
+        if not kbs:
+            return {"contexts": [], "citations": []}
         res = await container.knowledge_service.search_knowledge_bases(
             tenant_id=tenant_id,
             user_id=owner_user_id,
@@ -96,6 +98,8 @@ def _build_mcp_server(container: AppContainer, tenant_id: int, owner_user_id: in
                 query=str(args["query"]),
                 mode=SearchMode(str(args.get("mode") or "hybrid")),
                 top_k=int(args.get("top_k") or 0),
+                include_wiki=bool(args.get("include_wiki", True)),
+                expand_wiki_links=bool(args.get("expand_wiki_links", True)),
             ),
         )
         return {
@@ -105,6 +109,8 @@ def _build_mcp_server(container: AppContainer, tenant_id: int, owner_user_id: in
 
     async def _list_docs(args: dict[str, Any]) -> dict[str, Any]:
         kbs = _resolve_kbs(args.get("kb_ids"))
+        if not kbs:
+            return {"documents": []}
         docs = await container.knowledge_service.list_ready_documents(tenant_id, kbs, keyword=str(args.get("query") or ""))
         return {
             "documents": [

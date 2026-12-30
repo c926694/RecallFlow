@@ -1,3 +1,4 @@
+from datetime import datetime
 from typing import Any, Protocol
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -9,7 +10,9 @@ from app.core.agent.memory.manager import (
     VALID_MEMORY_CATEGORIES,
     CandidateMemory,
     MemoryEvolutionManager,
+    MemoryRecallConfig,
     MemoryRecord,
+    score_and_select_memories,
 )
 from app.core.agent.types import Message
 from app.infra.llm.resolver import ResolvedProviders
@@ -34,12 +37,23 @@ class _MemoryStoreAdapter:
         self._repo = repo
         self._providers = providers
 
-    async def search_active(self, tenant_id: int, user_id: int, query: str, top_k: int = 5) -> list[MemoryRecord]:
+    async def search_active(
+        self,
+        tenant_id: int,
+        user_id: int,
+        query: str,
+        top_k: int = 5,
+        recall_config: MemoryRecallConfig | None = None,
+        now: datetime | None = None,
+    ) -> list[MemoryRecord]:
         p = await self._providers.resolve_providers(tenant_id)
         vec = (await p.embedding.embed([query], is_query=True))[0]
+        candidate_limit = max(top_k * 4, 20)
         async with self._sf() as session:
-            pairs = await self._repo.search_active_memories(session, tenant_id, user_id, vec, search_text(query), top_k)
-        return [
+            pairs = await self._repo.search_active_memories(
+                session, tenant_id, user_id, vec, query, candidate_limit
+            )
+        raw_records = [
             MemoryRecord(
                 id=m.id,
                 category=m.category,
@@ -49,9 +63,16 @@ class _MemoryStoreAdapter:
                 superseded_by=m.superseded_by,
                 version=m.version,
                 score=score,
+                relevance_score=score,
+                updated_at=m.updated_at,
+                created_at=m.created_at,
             )
             for m, score in pairs
         ]
+        if recall_config is not None:
+            return score_and_select_memories(raw_records, config=recall_config, now=now)
+        # 默认供演化冲突检测使用：按相关性取 Top-K 且严格排除失效项
+        return [r for r in raw_records if r.status == "active"][:top_k]
 
     async def has_exact_active(self, tenant_id: int, user_id: int, content: str) -> bool:
         async with self._sf() as session:
@@ -139,10 +160,12 @@ class MemoryService:
         session_factory: async_sessionmaker[AsyncSession],
         repo: Repository,
         providers: ProviderResolverProtocol,
+        recall_config: MemoryRecallConfig | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._repo = repo
         self._providers = providers
+        self._recall_config = recall_config or MemoryRecallConfig()
         self._store = _MemoryStoreAdapter(session_factory, repo, providers)
         self._evolution = MemoryEvolutionManager(self._store)
 
@@ -223,8 +246,43 @@ class MemoryService:
             if deleted == 0:
                 raise BizError(CODE_NOT_FOUND)
 
-    async def search_active(self, tenant_id: int, user_id: int, query: str, top_k: int = 5) -> list[MemoryRecord]:
-        return await self._store.search_active(tenant_id, user_id, query, top_k=top_k)
+    async def search_active(
+        self,
+        tenant_id: int,
+        user_id: int,
+        query: str,
+        top_k: int = 5,
+        max_budget_tokens: int = 0,
+        max_budget_chars: int = 0,
+        now: datetime | None = None,
+    ) -> list[MemoryRecord]:
+        cfg = MemoryRecallConfig(
+            half_life_days=self._recall_config.half_life_days,
+            relevance_weight=self._recall_config.relevance_weight,
+            recency_weight=self._recall_config.recency_weight,
+            min_relevance_score=self._recall_config.min_relevance_score,
+            max_items=top_k,
+            max_budget_tokens=max_budget_tokens,
+            max_budget_chars=max_budget_chars,
+        )
+        return await self._store.search_active(tenant_id, user_id, query, top_k=top_k, recall_config=cfg, now=now)
+
+    async def recall_for_prompt(
+        self,
+        tenant_id: int,
+        user_id: int,
+        query: str,
+        now: datetime | None = None,
+    ) -> list[MemoryRecord]:
+        # 结合相关性与时间衰减召回有效记忆，并严格限制注入 Token 与字符预算
+        return await self._store.search_active(
+            tenant_id,
+            user_id,
+            query,
+            top_k=self._recall_config.max_items,
+            recall_config=self._recall_config,
+            now=now,
+        )
 
     async def extract_and_evolve_session(
         self, tenant_id: int, user_id: int, session_id: int, message_id: int = 0

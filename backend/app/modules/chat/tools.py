@@ -51,12 +51,20 @@ def build_agent_tools(
                 raise ValueError(f"知识库 {kid} 不在当前会话授权范围内")
         return parsed
 
-    # 1. L2 混合检索工具（支持多子查询并发召回与多轮指代消解）
+    # 1. L2 混合检索工具（集成文档与 Wiki 检索、同库一跳双链扩展、去重融合与多子查询并发召回）
     async def _search_knowledge(args: dict[str, Any]) -> ToolResult:
         target_kbs = _restrict_kbs(args.get("kb_ids"))
+        if not target_kbs:
+            return ToolResult(
+                success=True,
+                output="当前会话未绑定授权知识库，无法执行知识检索。",
+                data={"citations": [], "retry_recommended": False, "retrieval_trace": {}},
+            )
         mode = SearchMode(str(args.get("mode") or "hybrid"))
         top_k = int(args.get("top_k") or 0)
         sub_queries = [str(q).strip() for q in (args.get("queries") or []) if str(q).strip()]
+        include_wiki = bool(args.get("include_wiki", True))
+        expand_wiki_links = bool(args.get("expand_wiki_links", True))
         res = await knowledge.search_knowledge_bases(
             tenant_id=tenant_id,
             user_id=user_id,
@@ -68,6 +76,8 @@ def build_agent_tools(
                 history=recent_history,
                 sub_queries=sub_queries,
                 enable_rewrite=bool(args.get("enable_rewrite", False)),
+                include_wiki=include_wiki,
+                expand_wiki_links=expand_wiki_links,
             ),
         )
         lines: list[str] = []
@@ -75,10 +85,14 @@ def build_agent_tools(
         for block in res.contexts:
             c = block.citation
             best_score = max(best_score, c.score)
-            lines.append(
-                f"[{c.index}] {c.kb_name} | {c.doc_name} | 第 {c.page_num} 页 | {c.heading_path}\n"
-                f"{truncate_chars(block.content, 1800)}"
-            )
+            if c.source_type == "wiki":
+                ver_note = f", v{c.wiki_version}" if c.wiki_version else ""
+                dir_note = f"/{c.link_direction}" if c.link_direction else ""
+                link_note = f", 双链扩展自 [[{c.linked_from_slug}]]{dir_note}" if c.linked_from_slug else ""
+                header = f"[{c.index}] {c.kb_name} | {c.doc_name} | {c.heading_path} (slug={c.wiki_slug}{ver_note}{link_note})"
+            else:
+                header = f"[{c.index}] {c.kb_name} | {c.doc_name} | 第 {c.page_num} 页 | {c.heading_path}"
+            lines.append(f"{header}\n{truncate_chars(block.content, 1800)}")
         retry_recommended = len(res.citations) == 0 or best_score < 0.25
         if retry_recommended:
             lines.append("未检索到高置信度证据，建议改写查询词或先调用 list_documents 与 get_document_outline 定位文档章节。")
@@ -95,6 +109,8 @@ def build_agent_tools(
     # 2. L0 文档目录与摘要工具
     async def _list_documents(args: dict[str, Any]) -> ToolResult:
         target_kbs = _restrict_kbs(args.get("kb_ids"))
+        if not target_kbs:
+            return ToolResult(success=True, output="当前会话未绑定授权知识库。", data={"documents": []})
         docs = await knowledge.list_ready_documents(tenant_id, target_kbs, keyword=str(args.get("keyword") or ""))
         if not docs:
             return ToolResult(success=True, output="授权知识库内暂无已就绪文档。", data={"documents": []})
@@ -234,7 +250,7 @@ def build_agent_tools(
     registry.register(
         FunctionTool(
             name="search_knowledge",
-            description="在授权知识库执行混合检索（向量+全文+RRF+重排），返回带 [1][2] 编号的父块证据；支持 queries 传入多条子查询一次并发召回",
+            description="在授权知识库执行文档与 Wiki 融合检索（含同库一跳双链扩展、RRF 与重排），返回带 [1][2] 编号的可追溯证据；支持 queries 传入多条子查询一次并发召回",
             parameters={
                 "type": "object",
                 "properties": {
@@ -244,6 +260,8 @@ def build_agent_tools(
                     "kb_ids": {"type": "array", "items": {"type": "string"}},
                     "top_k": {"type": "integer", "minimum": 1, "maximum": 30},
                     "enable_rewrite": {"type": "boolean"},
+                    "include_wiki": {"type": "boolean"},
+                    "expand_wiki_links": {"type": "boolean"},
                 },
                 "required": ["query"],
             },
@@ -369,40 +387,75 @@ def build_agent_tools(
         )
     )
 
-    # 9. 注册 Wiki 协同工具
+    # 9. 注册 Wiki 协同工具（全工具强制校验会话授权 kb_map，检索/读取工具默认仅返回已发布页面并附带溯源引用）
     if allowed_kb_ids:
         default_kb = allowed_kb_ids[0]
 
-        async def _wiki_list(args: dict[str, Any]) -> ToolResult:
-            kid = int(args.get("kb_id") or default_kb)
+        def _resolve_wiki_kb(raw_kb_id: Any) -> int:
+            if raw_kb_id is None or str(raw_kb_id).strip() == "":
+                return default_kb
+            raw_str = str(raw_kb_id).strip()
+            if not raw_str.isdigit():
+                raise ValueError(f"知识库标识 {raw_kb_id} 格式无效")
+            kid = int(raw_str)
             if kid not in kb_map:
-                raise ValueError("知识库不在授权范围内")
+                raise ValueError(f"知识库 {kid} 不在当前会话授权范围内")
+            return kid
+
+        async def _wiki_list(args: dict[str, Any]) -> ToolResult:
+            kid = _resolve_wiki_kb(args.get("kb_id"))
             pages = await wiki.list_pages(tenant_id, user_id, kid, query=str(args.get("query") or ""))
-            text = "\n".join(f"{p.slug} | {p.title} | v{p.version} | {p.folder_path}" for p in pages)
-            return ToolResult(success=True, output=text or "该知识库暂无 Wiki 页面。")
+            published_pages = [p for p in pages if p.status == "published"]
+            text = "\n".join(f"{p.slug} | {p.title} | v{p.version} | {p.folder_path}" for p in published_pages)
+            return ToolResult(success=True, output=text or "该知识库暂无已发布 Wiki 页面。")
 
         async def _wiki_read(args: dict[str, Any]) -> ToolResult:
-            kid = int(args.get("kb_id") or default_kb)
+            kid = _resolve_wiki_kb(args.get("kb_id"))
             detail = await wiki.get_page_detail(tenant_id, user_id, kid, str(args["slug"]))
             p = detail["page"]
-            return ToolResult(success=True, output=f"# {p['title']} (slug={p['slug']}, v{p['version']})\n\n{p['content']}")
+            if p.get("status") != "published":
+                raise ValueError("该 Wiki 页面尚未发布，不可用于问答引用")
+            folder = str(p.get("folder_path") or "").strip("/")
+            heading = f"wiki/{folder}/{p['slug']}" if folder else f"wiki/{p['slug']}"
+            body = str(p.get("content") or "")
+            cit = Citation(
+                index=1,
+                kb_id=kid,
+                kb_name=kb_map[kid],
+                doc_id=int(p["id"]),
+                doc_name=f"Wiki: {p['title']}",
+                heading_path=heading,
+                start_offset=0,
+                end_offset=len(body),
+                snippet=truncate_chars(body or str(p["title"]), 320),
+                score=1.0,
+                source_type="wiki",
+                wiki_slug=str(p["slug"]),
+                wiki_version=int(p.get("version") or 1),
+                source_doc_ids=[str(x) for x in (p.get("source_doc_ids") or [])],
+            )
+            return ToolResult(
+                success=True,
+                output=f"[1] {kb_map[kid]} | Wiki: {p['title']} | {heading} (slug={p['slug']}, v{p['version']})\n\n{body}",
+                data={"citations": [cit]},
+            )
 
         async def _wiki_write(args: dict[str, Any]) -> ToolResult:
-            kid = int(args.get("kb_id") or default_kb)
+            kid = _resolve_wiki_kb(args.get("kb_id"))
             saved = await wiki.write_page_upsert(
                 tenant_id, user_id, kid, str(args["slug"]), str(args["title"]), str(args["content"]), str(args.get("change_summary") or "")
             )
             return ToolResult(success=True, output=f"已保存 Wiki 页面 {saved.slug}（v{saved.version}）。")
 
         async def _wiki_replace(args: dict[str, Any]) -> ToolResult:
-            kid = int(args.get("kb_id") or default_kb)
+            kid = _resolve_wiki_kb(args.get("kb_id"))
             saved = await wiki.replace_text(
                 tenant_id, user_id, kid, str(args["slug"]), str(args["old_text"]), str(args["new_text"]), int(args["expected_version"])
             )
             return ToolResult(success=True, output=f"已替换 Wiki 页面 {saved.slug} 正文并升至 v{saved.version}。")
 
         async def _wiki_flag(args: dict[str, Any]) -> ToolResult:
-            kid = int(args.get("kb_id") or default_kb)
+            kid = _resolve_wiki_kb(args.get("kb_id"))
             issue = await wiki.create_issue(
                 tenant_id,
                 user_id,

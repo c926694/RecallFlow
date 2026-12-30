@@ -33,6 +33,7 @@ class ChatStreamReq(BaseModel):
     enable_web_search: bool = False
     enable_sandbox: bool = True
     enable_collaboration: bool = False
+    enable_mcp_tools: bool = True
     max_steps: int = Field(default=8, ge=1, le=20)
 
 

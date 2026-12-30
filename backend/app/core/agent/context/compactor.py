@@ -1,9 +1,12 @@
+import logging
 from dataclasses import dataclass
 
 from app.common.text import estimate_tokens, truncate_chars
 from app.core.agent.context.cutpoint import find_cut_point
 from app.core.agent.model.provider import ChatProvider, ChatRequest
 from app.core.agent.types import Message
+
+_logger = logging.getLogger(__name__)
 
 
 @dataclass(slots=True)
@@ -102,18 +105,22 @@ class ContextCompactor:
                 "3) 关键实体/文档标识；4) 未完成事项。不超过 500 字。\n"
                 f"已有摘要：{prev_summary or '无'}\n\n新增早期对话：\n{transcript}"
             )
-            resp = await self._chat.chat(
-                ChatRequest(
-                    messages=[
-                        Message(role="system", content="你是对话上下文压缩助手，仅输出摘要正文。"),
-                        Message(role="user", content=prompt),
-                    ],
-                    temperature=0.0,
-                    max_tokens=600,
+            try:
+                resp = await self._chat.chat(
+                    ChatRequest(
+                        messages=[
+                            Message(role="system", content="你是对话上下文压缩助手，仅输出摘要正文。"),
+                            Message(role="user", content=prompt),
+                        ],
+                        temperature=0.0,
+                        max_tokens=600,
+                    )
                 )
-            )
-            if resp.message.content.strip():
-                return resp.message.content.strip()
+            except Exception as exc:
+                _logger.warning("上下文摘要调用失败，使用截断摘要（%s）", type(exc).__name__)
+            else:
+                if resp.message.content.strip():
+                    return resp.message.content.strip()
 
         parts = [p for p in (prev_summary.strip(), truncate_chars(transcript, 900)) if p]
         return "\n".join(parts)

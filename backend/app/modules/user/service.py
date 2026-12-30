@@ -1,19 +1,30 @@
 import hashlib
+import json
 import secrets
-from typing import Any
+from typing import Any, Protocol
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.common.jwt import JWTManager, TokenClaims
 from app.common.password import hash_password, verify_password
 from app.common.snowflake import next_id
+from app.common.tenant import DEFAULT_TENANT_ID
 from app.common.tx import within_transaction
+from app.core.agent.mcp.client import (
+    MCPServerConfig,
+    validate_mcp_server_name,
+    validate_mcp_server_url,
+)
+from app.core.agent.mcp.manager import MCPClientPolicy
 from app.infra.llm.resolver import ProviderResolver, ResolvedProviders
 from app.modules.user.models import MCPEndpoint, Tenant, User
 from app.modules.user.repository import Repository
 from app.modules.user.schemas import (
     AuthResultSchema,
     LoginReq,
+    MCPClientConfigReq,
+    MCPClientConfigSchema,
+    MCPClientServerSchema,
     MCPEndpointCreatedSchema,
     MCPEndpointReq,
     MCPEndpointSchema,
@@ -25,13 +36,14 @@ from app.modules.user.schemas import (
     to_user_schema,
 )
 from app.transport.http.response import (
+    CODE_FORBIDDEN,
+    CODE_INVALID_PARAMS,
     CODE_NOT_FOUND,
     CODE_USER_ALREADY_EXISTS,
     CODE_USER_INVALID_CREDENTIALS,
     BizError,
 )
 
-DEFAULT_TENANT_ID = 1
 DEFAULT_TENANT_SLUG = "default"
 _SECRET_KEYS = {"openai_api_key", "embedding_api_key", "rerank_api_key", "vlm_api_key", "web_search_api_key"}
 _ALLOWED_CONFIG_KEYS = {
@@ -53,6 +65,14 @@ _ALLOWED_CONFIG_KEYS = {
 }
 
 
+class TenantChunkPartitionManager(Protocol):
+    # 在租户创建事务中建立文档分片分区
+    async def ensure_tenant_chunk_partition(self, session: AsyncSession, tenant_id: int) -> None: ...
+
+    # 在租户清理事务中删除文档分片分区
+    async def drop_tenant_chunk_partition(self, session: AsyncSession, tenant_id: int) -> None: ...
+
+
 class UserService:
     def __init__(
         self,
@@ -60,11 +80,19 @@ class UserService:
         repo: Repository,
         jwt_mgr: JWTManager,
         provider_resolver: ProviderResolver,
+        mcp_client_enabled: bool = False,
+        mcp_client_servers_json: str = "[]",
+        mcp_client_allowed_hosts: str = "",
+        chunk_partitions: TenantChunkPartitionManager | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._repo = repo
         self._jwt = jwt_mgr
         self._resolver = provider_resolver
+        self._chunk_partitions = chunk_partitions
+        self._default_mcp_enabled = bool(mcp_client_enabled)
+        self._mcp_allowed_hosts = [h.strip().lower() for h in mcp_client_allowed_hosts.split(",") if h.strip()]
+        self._default_mcp_servers = _parse_static_mcp_servers(mcp_client_servers_json)
 
     async def ensure_default_admin(self) -> None:
         # 1. 确保默认工作空间 default 与管理员账号 admin（密码 admin）存在
@@ -87,6 +115,8 @@ class UserService:
                         role="admin",
                     ),
                 )
+            if self._chunk_partitions is not None:
+                await self._chunk_partitions.ensure_tenant_chunk_partition(session, tenant.id)
 
     async def register(self, req: RegisterReq) -> AuthResultSchema:
         # 1. 解析目标工作空间（若指定新名称则创建独立租户，否则加入指定或默认空间）
@@ -96,7 +126,7 @@ class UserService:
             if existing is not None:
                 raise BizError(CODE_USER_ALREADY_EXISTS)
 
-            # 2. 创建用户记录并签发 JWT
+            # 2. 创建用户记录，为新工作空间建立分片分区后签发 JWT
             role = "admin" if is_new_tenant else "member"
             user = await self._repo.create_user(
                 session,
@@ -108,6 +138,8 @@ class UserService:
                     role=role,
                 ),
             )
+            if is_new_tenant and self._chunk_partitions is not None:
+                await self._chunk_partitions.ensure_tenant_chunk_partition(session, tenant.id)
             token = self._jwt.create_token(
                 TokenClaims(user_id=user.id, tenant_id=tenant.id, username=user.username, role=user.role)
             )
@@ -140,6 +172,16 @@ class UserService:
     async def find_user(self, tenant_id: int, user_id: int) -> User | None:
         async with self._session_factory() as session:
             return await self._repo.find_user_by_id(session, tenant_id, user_id)
+
+    async def delete_ephemeral_tenant(self, tenant_id: int) -> None:
+        # 清理离线基准测试创建的临时隔离租户及下属用户（保护默认工作空间不可误删）
+        if tenant_id <= 0 or tenant_id == DEFAULT_TENANT_ID:
+            return
+        async with within_transaction(self._session_factory) as session:
+            await self._repo.delete_users_by_tenant(session, tenant_id)
+            await self._repo.delete_tenant_by_id(session, tenant_id)
+            if self._chunk_partitions is not None:
+                await self._chunk_partitions.drop_tenant_chunk_partition(session, tenant_id)
 
     async def get_tenant_settings(self, tenant_id: int) -> dict[str, str]:
         # 1. 读取租户配置并对全部密钥字段做脱敏处理
@@ -242,6 +284,106 @@ class UserService:
             await self._repo.touch_mcp_endpoint_last_used(session, ep.id)
         return ep
 
+    async def get_mcp_client_config(self, tenant_id: int, user_role: str) -> MCPClientConfigSchema:
+        # 1. 仅租户管理员允许查看外部 MCP 客户端配置（密钥脱敏返回，显式透出部署总开关状态）
+        if user_role != "admin":
+            raise BizError(CODE_FORBIDDEN, "仅管理员可管理外部 MCP 客户端配置")
+        policy = await self.resolve_mcp_client_policy(tenant_id)
+        return _to_mcp_client_config_schema(policy, deployment_enabled=self._default_mcp_enabled)
+
+    async def update_mcp_client_config(
+        self, tenant_id: int, user_role: str, req: MCPClientConfigReq
+    ) -> MCPClientConfigSchema:
+        # 1. 仅租户管理员允许配置外部 MCP 客户端，且受部署级总开关与主机白名单硬约束
+        if user_role != "admin":
+            raise BizError(CODE_FORBIDDEN, "仅管理员可修改外部 MCP 客户端配置")
+        if not self._default_mcp_enabled and (req.enabled or any(srv.enabled for srv in req.servers)):
+            raise BizError(CODE_FORBIDDEN, "部署级外部 MCP 总开关（MCP_CLIENT_ENABLED）已关闭，禁止启用外部 MCP 客户端")
+
+        # 2. 校验服务名称唯一性、URL 与部署级主机白名单；更换 URL 时禁止复用旧密钥
+        async with within_transaction(self._session_factory) as session:
+            tenant = await self._repo.find_tenant_by_id(session, tenant_id)
+            if tenant is None:
+                raise BizError(CODE_NOT_FOUND)
+            merged_cfg = dict(tenant.model_config or {})
+            prev_raw = merged_cfg.get("mcp_client_config")
+            prev_servers: dict[str, tuple[str, str]] = {}
+            if isinstance(prev_raw, dict):
+                for item in prev_raw.get("servers") or []:
+                    if isinstance(item, dict) and item.get("name"):
+                        prev_servers[str(item["name"])] = (
+                            str(item.get("url") or "").strip(),
+                            str(item.get("api_key") or ""),
+                        )
+
+            seen_names: set[str] = set()
+            serialized_servers: list[dict[str, Any]] = []
+            for srv in req.servers:
+                try:
+                    clean_name = validate_mcp_server_name(srv.name)
+                    clean_url = validate_mcp_server_url(srv.url, allowed_hosts=self._mcp_allowed_hosts)
+                except ValueError as exc:
+                    raise BizError(CODE_INVALID_PARAMS, str(exc)) from exc
+                if clean_name in seen_names:
+                    raise BizError(CODE_INVALID_PARAMS, f"重复的 MCP 服务名称：{clean_name}")
+                seen_names.add(clean_name)
+
+                prev_url, prev_key = prev_servers.get(clean_name, ("", ""))
+                # 仅在服务 URL 未变化且留空 api_key 时沿用原密钥，更换 URL 时强制清空旧密钥防凭据外泄
+                if srv.api_key.strip():
+                    effective_key = srv.api_key.strip()
+                elif prev_url and clean_url == prev_url:
+                    effective_key = prev_key
+                else:
+                    effective_key = ""
+
+                whitelist = sorted({t.strip() for t in srv.allowed_tools if t.strip()})
+                approval_tools = sorted({t.strip() for t in srv.approval_tools if t.strip()})
+                serialized_servers.append(
+                    {
+                        "name": clean_name,
+                        "url": clean_url,
+                        "enabled": bool(srv.enabled),
+                        "api_key": effective_key,
+                        "auth_header": srv.auth_header,
+                        "allowed_tools": whitelist,
+                        "timeout_seconds": float(srv.timeout_seconds),
+                        "requires_approval": bool(srv.requires_approval),
+                        "approval_tools": approval_tools,
+                        "concurrent_safe": bool(srv.concurrent_safe),
+                    }
+                )
+
+            merged_cfg["mcp_client_config"] = {
+                "enabled": bool(req.enabled),
+                "servers": serialized_servers,
+            }
+            await self._repo.update_tenant_model_config(session, tenant_id, merged_cfg)
+
+        policy = await self.resolve_mcp_client_policy(tenant_id)
+        return _to_mcp_client_config_schema(policy, deployment_enabled=self._default_mcp_enabled)
+
+    async def resolve_mcp_client_policy(self, tenant_id: int) -> MCPClientPolicy:
+        # 部署级总开关为硬约束：关闭时任何租户配置均不可越权启用外部 MCP 客户端
+        if not self._default_mcp_enabled:
+            return MCPClientPolicy(enabled=False, servers=[], allowed_hosts=list(self._mcp_allowed_hosts))
+
+        async with self._session_factory() as session:
+            tenant = await self._repo.find_tenant_by_id(session, tenant_id)
+        raw_cfg = (tenant.model_config or {}).get("mcp_client_config") if tenant is not None else None
+        if isinstance(raw_cfg, dict):
+            servers = [_dict_to_mcp_server(item) for item in (raw_cfg.get("servers") or []) if isinstance(item, dict)]
+            return MCPClientPolicy(
+                enabled=bool(raw_cfg.get("enabled", False)),
+                servers=[s for s in servers if s is not None],
+                allowed_hosts=list(self._mcp_allowed_hosts),
+            )
+        return MCPClientPolicy(
+            enabled=bool(self._default_mcp_servers),
+            servers=list(self._default_mcp_servers),
+            allowed_hosts=list(self._mcp_allowed_hosts),
+        )
+
     async def _find_tenant_by_identifier(self, session: AsyncSession, identifier: str) -> Tenant | None:
         clean = identifier.strip()
         if not clean:
@@ -280,7 +422,70 @@ def _mask_model_config(cfg: dict[str, Any]) -> dict[str, str]:
     for key in _ALLOWED_CONFIG_KEYS:
         val = str(cfg.get(key) or "").strip()
         if key in _SECRET_KEYS and val:
-            masked[key] = f"{val[:4]}****{val[-4:]}" if len(val) > 8 else "****"
+            masked[key] = _mask_secret(val)
         else:
             masked[key] = val
     return masked
+
+
+def _mask_secret(val: str) -> str:
+    clean = val.strip()
+    if not clean:
+        return ""
+    return f"{clean[:4]}****{clean[-4:]}" if len(clean) > 8 else "****"
+
+
+def _dict_to_mcp_server(item: dict[str, Any]) -> MCPServerConfig | None:
+    name = str(item.get("name") or "").strip()
+    url = str(item.get("url") or "").strip()
+    if not name or not url:
+        return None
+    return MCPServerConfig(
+        name=name,
+        url=url,
+        enabled=bool(item.get("enabled", False)),
+        api_key=str(item.get("api_key") or "").strip(),
+        auth_header=str(item.get("auth_header") or "X-API-Key").strip() or "X-API-Key",
+        allowed_tools=[str(t).strip() for t in (item.get("allowed_tools") or []) if str(t).strip()],
+        timeout_seconds=float(item.get("timeout_seconds", 15.0)),
+        requires_approval=bool(item.get("requires_approval", True)),
+        approval_tools=[str(t).strip() for t in (item.get("approval_tools") or []) if str(t).strip()],
+        concurrent_safe=bool(item.get("concurrent_safe", False)),
+    )
+
+
+def _parse_static_mcp_servers(raw_json: str) -> list[MCPServerConfig]:
+    if not raw_json or not raw_json.strip():
+        return []
+    try:
+        parsed = json.loads(raw_json)
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(parsed, list):
+        return []
+    servers = [_dict_to_mcp_server(item) for item in parsed if isinstance(item, dict)]
+    return [s for s in servers if s is not None]
+
+
+def _to_mcp_client_config_schema(policy: MCPClientPolicy, deployment_enabled: bool) -> MCPClientConfigSchema:
+    return MCPClientConfigSchema(
+        deployment_enabled=deployment_enabled,
+        enabled=deployment_enabled and policy.enabled,
+        allowed_hosts=list(policy.allowed_hosts),
+        servers=[
+            MCPClientServerSchema(
+                name=s.name,
+                url=s.url,
+                enabled=s.enabled,
+                has_api_key=bool(s.api_key),
+                api_key_masked=_mask_secret(s.api_key),
+                auth_header=s.auth_header,
+                allowed_tools=list(s.allowed_tools),
+                timeout_seconds=s.timeout_seconds,
+                requires_approval=s.requires_approval,
+                approval_tools=list(s.approval_tools),
+                concurrent_safe=s.concurrent_safe,
+            )
+            for s in policy.servers
+        ],
+    )

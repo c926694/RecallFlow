@@ -1,3 +1,4 @@
+from collections.abc import Callable, Sequence
 import time
 from typing import Any, Protocol
 
@@ -11,11 +12,17 @@ from app.core.agent.collaboration.store import CollabMessageRecord, CollabRunRec
 from app.core.agent.events import EVENT_DONE, EVENT_ERROR, EventSink, NullEventSink
 from app.core.agent.harness.harness import Harness, ResumeRequest, RunRequest
 from app.core.agent.hitl.store import ApprovalDecision, ApprovalTicket
-from app.core.agent.runtime.engine import ExecInput, RuntimeEngine
-from app.core.agent.runtime.state import Checkpoint
+from app.core.agent.hooks import LifecycleHook
+from app.core.agent.mcp.adapter import register_mcp_tools
+from app.core.agent.mcp.manager import MCPClientManager, MCPClientPolicy
+from app.core.agent.memory.manager import DEFAULT_MEMORY_BUDGET_CHARS, DEFAULT_MEMORY_BUDGET_TOKENS
+from app.core.agent.runtime.engine import DEFAULT_MAX_TOOL_CONCURRENCY, ExecInput, RuntimeEngine
+from app.core.agent.runtime.state import Checkpoint, PendingToolCall
 from app.core.agent.sandbox.manager import SandboxAuditRecord, SandboxManager, SandboxScope
+from app.core.agent.sandbox.policy import SandboxConfig
 from app.core.agent.sandbox.tool import SessionOffloadSink
 from app.core.agent.session.store import SessionContext
+from app.core.agent.tool.registry import ToolRegistry
 from app.core.agent.types import Message, RunStatus, SpanRecord
 from app.infra.llm.resolver import ResolvedProviders
 from app.infra.logger import logger
@@ -75,6 +82,27 @@ class ProviderResolverProtocol(Protocol):
     async def resolve_providers(self, tenant_id: int, override_embedding_model: str = "") -> ResolvedProviders: ...
 
 
+class MCPClientPolicyProvider(Protocol):
+    # 按租户解析管理员配置的外部 Streamable HTTP MCP 客户端策略
+    async def resolve_mcp_client_policy(self, tenant_id: int) -> MCPClientPolicy: ...
+
+
+def _new_checkpoint(
+    tenant_id: int, user_id: int, session_id: int, trace_id: int, approval_id: int, iteration: int, payload: dict[str, Any]
+) -> AgentCheckpoint:
+    return AgentCheckpoint(
+        id=next_id(),
+        tenant_id=tenant_id,
+        user_id=user_id,
+        session_id=session_id,
+        trace_id=trace_id,
+        approval_id=approval_id,
+        status="paused",
+        iteration=iteration,
+        payload=payload,
+    )
+
+
 class _SessionStoreAdapter:
     def __init__(self, session_factory: async_sessionmaker[AsyncSession], repo: Repository) -> None:
         self._sf = session_factory
@@ -85,12 +113,9 @@ class _SessionStoreAdapter:
             chat_session = await self._repo.find_session(session, tenant_id, user_id, session_id)
             if chat_session is None:
                 return SessionContext(session_id=session_id, tenant_id=tenant_id, user_id=user_id)
-            msgs = await self._repo.list_messages(session, tenant_id, session_id)
-
-        if chat_session.compacted_until_msg_id > 0:
-            idx = next((i for i, m in enumerate(msgs) if m.id == chat_session.compacted_until_msg_id), -1)
-            if idx >= 0:
-                msgs = msgs[idx + 1 :]
+            msgs = await self._repo.list_messages(
+                session, tenant_id, session_id, after_id=chat_session.compacted_until_msg_id
+            )
         history = [Message(role=m.role, content=m.content, persisted_id=m.id) for m in msgs]
         return SessionContext(
             session_id=session_id,
@@ -120,23 +145,10 @@ class _SessionStoreAdapter:
         iteration: int,
         payload: dict[str, Any],
     ) -> int:
-        cp_id = next_id()
+        checkpoint = _new_checkpoint(tenant_id, user_id, session_id, trace_id, approval_id, iteration, payload)
         async with within_transaction(self._sf) as session:
-            await self._repo.create_checkpoint(
-                session,
-                AgentCheckpoint(
-                    id=cp_id,
-                    tenant_id=tenant_id,
-                    user_id=user_id,
-                    session_id=session_id,
-                    trace_id=trace_id,
-                    approval_id=approval_id,
-                    status="paused",
-                    iteration=iteration,
-                    payload=payload,
-                ),
-            )
-        return cp_id
+            await self._repo.create_checkpoint(session, checkpoint)
+        return checkpoint.id
 
     async def load_checkpoint_by_approval(self, tenant_id: int, approval_id: int) -> tuple[int, dict[str, Any]] | None:
         async with self._sf() as session:
@@ -148,6 +160,14 @@ class _SessionStoreAdapter:
     async def mark_checkpoint_resumed(self, tenant_id: int, checkpoint_id: int) -> None:
         async with within_transaction(self._sf) as session:
             await self._repo.update_checkpoint_status(session, tenant_id, checkpoint_id, "resumed")
+
+    async def transition_checkpoint(
+        self, tenant_id: int, checkpoint_id: int, expected_status: str, status: str
+    ) -> None:
+        async with within_transaction(self._sf) as session:
+            affected = await self._repo.update_checkpoint_status(session, tenant_id, checkpoint_id, status, expected_status)
+            if affected != 1:
+                raise LookupError(f"检查点 {checkpoint_id} 的状态已变更")
 
 
 class _ApprovalStoreAdapter:
@@ -165,23 +185,8 @@ class _ApprovalStoreAdapter:
         tool_args: dict[str, Any],
         reason: str,
     ) -> ApprovalTicket:
-        approval_id = next_id()
         async with within_transaction(self._sf) as session:
-            row = await self._repo.create_approval(
-                session,
-                AgentApproval(
-                    id=approval_id,
-                    tenant_id=tenant_id,
-                    user_id=user_id,
-                    session_id=session_id,
-                    trace_id=trace_id,
-                    checkpoint_id=0,
-                    tool_name=tool_name,
-                    tool_args=tool_args,
-                    reason=reason,
-                    status="pending",
-                ),
-            )
+            row = await self._create_pending(session, tenant_id, user_id, session_id, trace_id, tool_name, tool_args, reason)
         return ApprovalTicket(
             id=row.id,
             tenant_id=row.tenant_id,
@@ -193,6 +198,49 @@ class _ApprovalStoreAdapter:
             tool_args=dict(row.tool_args or {}),
             reason=row.reason,
             status=row.status,
+        )
+
+    async def save_pause(
+        self,
+        tenant_id: int,
+        user_id: int,
+        session_id: int,
+        trace_id: int,
+        pending: PendingToolCall,
+        iteration: int,
+        build_payload: Callable[[int], dict[str, Any]],
+    ) -> tuple[int, int]:
+        # 1. 创建待审批记录并将审批标识写入检查点快照。
+        async with within_transaction(self._sf) as session:
+            approval = await self._create_pending(
+                session, tenant_id, user_id, session_id, trace_id, pending.name, pending.arguments, pending.reason
+            )
+            checkpoint = _new_checkpoint(
+                tenant_id, user_id, session_id, trace_id, approval.id, iteration, build_payload(approval.id)
+            )
+            await self._repo.create_checkpoint(session, checkpoint)
+
+            # 2. 补全审批单反向关联，随检查点一同提交。
+            await self._repo.bind_approval_checkpoint(session, tenant_id, approval.id, checkpoint.id)
+        return approval.id, checkpoint.id
+
+    async def _create_pending(
+        self,
+        session: AsyncSession,
+        tenant_id: int,
+        user_id: int,
+        session_id: int,
+        trace_id: int,
+        tool_name: str,
+        tool_args: dict[str, Any],
+        reason: str,
+    ) -> AgentApproval:
+        return await self._repo.create_approval(
+            session,
+            AgentApproval(
+                id=next_id(), tenant_id=tenant_id, user_id=user_id, session_id=session_id, trace_id=trace_id,
+                checkpoint_id=0, tool_name=tool_name, tool_args=tool_args, reason=reason, status="pending",
+            ),
         )
 
     async def bind_checkpoint(self, tenant_id: int, approval_id: int, checkpoint_id: int) -> None:
@@ -407,6 +455,15 @@ class ChatService:
         providers: ProviderResolverProtocol,
         mq: MQProducer,
         sandbox_base_dir: str = ".scratch/sandboxes",
+        sandbox_config: SandboxConfig | None = None,
+        max_tool_concurrency: int = DEFAULT_MAX_TOOL_CONCURRENCY,
+        hooks: Sequence[LifecycleHook] | None = None,
+        mcp_clients: MCPClientPolicyProvider | None = None,
+        mcp_manager: MCPClientManager | None = None,
+        memory_budget_tokens: int = DEFAULT_MEMORY_BUDGET_TOKENS,
+        memory_budget_chars: int = DEFAULT_MEMORY_BUDGET_CHARS,
+        max_total_tokens: int = 0,
+        max_wall_seconds: float = 0.0,
     ) -> None:
         self._session_factory = session_factory
         self._repo = repo
@@ -415,16 +472,30 @@ class ChatService:
         self._memories = memories
         self._providers = providers
         self._mq = mq
-        self._runtime = RuntimeEngine()
+        self._mcp_clients = mcp_clients
+        self._mcp_manager = mcp_manager or MCPClientManager()
+        self._memory_budget_tokens = memory_budget_tokens
+        self._memory_budget_chars = memory_budget_chars
+        self._max_total_tokens = max_total_tokens
+        self._max_wall_seconds = max_wall_seconds
+        self._runtime = RuntimeEngine(max_tool_concurrency=max_tool_concurrency)
         self._session_store = _SessionStoreAdapter(session_factory, repo)
         self._approval_store = _ApprovalStoreAdapter(session_factory, repo)
         self._harness = Harness(
             runtime=self._runtime,
             sessions=self._session_store,
             approvals=self._approval_store,
+            hooks=hooks,
         )
-        self._sandbox = SandboxManager(base_dir=sandbox_base_dir, audit_store=_SandboxAuditAdapter(session_factory, repo))
+        self._sandbox = SandboxManager(
+            base_dir=sandbox_base_dir,
+            audit_store=_SandboxAuditAdapter(session_factory, repo),
+            config=sandbox_config,
+        )
         self._collab = CollaborationRuntime(_CollabStoreAdapter(session_factory, repo))
+
+    async def aclose(self) -> None:
+        await self._mcp_manager.aclose()
 
     async def create_session(self, tenant_id: int, user_id: int, req: CreateSessionReq) -> SessionSchema:
         # 1. 校验绑定的知识库均在当前用户可见范围内
@@ -509,7 +580,7 @@ class ChatService:
             if chat_session is None:
                 await sink.emit(EVENT_ERROR, {"message": "会话不存在"})
                 return
-            existing_msgs = await self._repo.list_messages(session, tenant_id, session_id)
+            recent_messages = await self._repo.list_messages(session, tenant_id, session_id, limit=4)
 
         raw_kb_ids = list(req.kb_ids) if req.kb_ids is not None else [int(x) for x in (chat_session.kb_ids or []) if str(x).isdigit()]
         visible_kbs = await self._knowledge.list_visible_kbs_raw(tenant_id, user_id, raw_kb_ids or None)
@@ -543,14 +614,14 @@ class ChatService:
                     status="running",
                 ),
             )
-            if not existing_msgs and chat_session.title in {"", "新对话", "新会话"}:
+            if not recent_messages and chat_session.title in {"", "新对话", "新会话"}:
                 auto_title = normalize_whitespace(req.query)[:24]
                 await self._repo.update_session_fields(session, tenant_id, session_id, {"title": auto_title})
 
-        # 3. 检索用户长期记忆并装配工具集，交由 Harness.run 执行
+        # 3. 结合相关性与时间衰减召回受预算约束的长期记忆，并装配工具集与可选 MCP 工具
         providers = await self._providers.resolve_providers(tenant_id)
-        active_memories = await self._memories.search_active(tenant_id, user_id, req.query, top_k=4)
-        recent_history = [f"{m.role}: {m.content[:200]}" for m in existing_msgs[-4:]]
+        active_memories = await self._memories.recall_for_prompt(tenant_id, user_id, req.query)
+        recent_history = [f"{m.role}: {m.content[:200]}" for m in recent_messages]
         collab_scope = CollabScope(
             tenant_id=tenant_id,
             user_id=user_id,
@@ -578,11 +649,16 @@ class ChatService:
             collab_scope=collab_scope,
             child_executor=self._make_child_executor(tenant_id, user_id, session_id, kb_map, providers, req.enable_web_search),
         )
+        if req.enable_mcp_tools:
+            await self._attach_mcp_tools(tenant_id, tools)
+
         system_prompt = build_system_prompt(
             kb_names=list(kb_map.items()),
             memories=active_memories,
             enable_sandbox=req.enable_sandbox,
             enable_collaboration=req.enable_collaboration,
+            memory_budget_tokens=self._memory_budget_tokens,
+            memory_budget_chars=self._memory_budget_chars,
         )
         offload_sink = SessionOffloadSink(self._sandbox, SandboxScope(tenant_id, user_id, session_id)) if req.enable_sandbox else None
         scope_options = {
@@ -590,6 +666,7 @@ class ChatService:
             "enable_web_search": req.enable_web_search,
             "enable_sandbox": req.enable_sandbox,
             "enable_collaboration": req.enable_collaboration,
+            "enable_mcp_tools": req.enable_mcp_tools,
         }
 
         try:
@@ -608,6 +685,8 @@ class ChatService:
                     sink=sink,
                     offload_sink=offload_sink,
                     scope_options=scope_options,
+                    max_total_tokens=self._max_total_tokens,
+                    max_wall_seconds=self._max_wall_seconds,
                 )
             )
         except Exception as exc:
@@ -672,6 +751,7 @@ class ChatService:
         enable_sandbox = bool(scope_opts.get("enable_sandbox", True))
         enable_web_search = bool(scope_opts.get("enable_web_search", False))
         enable_collab = bool(scope_opts.get("enable_collaboration", False))
+        enable_mcp_tools = bool(scope_opts.get("enable_mcp_tools", True))
 
         tools = build_agent_tools(
             tenant_id=tenant_id,
@@ -699,6 +779,8 @@ class ChatService:
             ),
             child_executor=self._make_child_executor(tenant_id, user_id, approval.session_id, kb_map, providers, enable_web_search),
         )
+        if enable_mcp_tools:
+            await self._attach_mcp_tools(tenant_id, tools)
         offload_sink = SessionOffloadSink(self._sandbox, SandboxScope(tenant_id, user_id, approval.session_id)) if enable_sandbox else None
 
         # 2. 调用 Harness.resume 从持久化检查点无损续跑
@@ -720,6 +802,8 @@ class ChatService:
                     chat_configured=providers.chat_configured,
                     sink=sink,
                     offload_sink=offload_sink,
+                    max_total_tokens=self._max_total_tokens,
+                    max_wall_seconds=self._max_wall_seconds,
                 )
             )
         except LookupError as exc:
@@ -784,6 +868,9 @@ class ChatService:
             "exit_code": res.exit_code,
             "stdout": res.stdout,
             "stderr": res.stderr,
+            "stdout_truncated": res.stdout_truncated,
+            "stderr_truncated": res.stderr_truncated,
+            "execution_mode": res.execution_mode,
             "duration_ms": res.duration_ms,
             "status": res.status,
             "error_message": res.error_message,
@@ -853,6 +940,8 @@ class ChatService:
                 tools=tools,
                 max_steps=max_steps,
                 sink=NullEventSink(),
+                max_total_tokens=self._max_total_tokens,
+                max_wall_seconds=self._max_wall_seconds,
             )
         )
         called_tools = [s.data["tool_name"] for s in output.steps if s.type == "tool_call" and "tool_name" in s.data]
@@ -910,6 +999,8 @@ class ChatService:
                     tools=child_tools,
                     max_steps=6,
                     sink=NullEventSink(),
+                    max_total_tokens=self._max_total_tokens,
+                    max_wall_seconds=self._max_wall_seconds,
                 )
             )
             return ChildResult(
@@ -1010,6 +1101,17 @@ class ChatService:
                 },
             },
         )
+
+    async def _attach_mcp_tools(self, tenant_id: int, registry: ToolRegistry) -> list[str]:
+        if self._mcp_clients is None:
+            return []
+        policy = await self._mcp_clients.resolve_mcp_client_policy(tenant_id)
+        if not policy.enabled or not policy.servers:
+            return []
+        registered, errors = await register_mcp_tools(registry, self._mcp_manager, policy, tenant_id=tenant_id)
+        for srv_name, err_msg in errors.items():
+            logger.warning("发现外部 MCP 服务工具失败: tenant_id=%s server=%s err=%s", tenant_id, srv_name, err_msg)
+        return registered
 
     async def _require_session(self, tenant_id: int, user_id: int, session_id: int) -> ChatSession:
         async with self._session_factory() as session:

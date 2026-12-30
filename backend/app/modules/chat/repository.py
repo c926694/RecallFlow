@@ -4,6 +4,7 @@ from typing import Any, Protocol
 from sqlalchemy import delete, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.common.text import extract_keyword_query_terms
 from app.modules.chat.models import (
     AgentApproval,
     AgentCheckpoint,
@@ -37,8 +38,10 @@ class Repository(Protocol):
     # 插入对话消息记录
     async def create_message(self, session: AsyncSession, msg: ChatMessage) -> ChatMessage: ...
 
-    # 按时间升序查询会话历史消息
-    async def list_messages(self, session: AsyncSession, tenant_id: int, session_id: int) -> list[ChatMessage]: ...
+    # 按时间升序查询会话历史消息，可从压缩边界之后读取或限制只取最近几条
+    async def list_messages(
+        self, session: AsyncSession, tenant_id: int, session_id: int, after_id: int = 0, limit: int = 0
+    ) -> list[ChatMessage]: ...
 
     # 删除会话下全部消息
     async def delete_messages_by_session(self, session: AsyncSession, tenant_id: int, session_id: int) -> None: ...
@@ -49,8 +52,10 @@ class Repository(Protocol):
     # 按审批单标识查询暂停中的检查点
     async def find_checkpoint_by_approval(self, session: AsyncSession, tenant_id: int, approval_id: int) -> AgentCheckpoint | None: ...
 
-    # 更新检查点状态
-    async def update_checkpoint_status(self, session: AsyncSession, tenant_id: int, checkpoint_id: int, status: str) -> None: ...
+    # 更新检查点状态，可要求当前状态与预期一致，返回受影响行数
+    async def update_checkpoint_status(
+        self, session: AsyncSession, tenant_id: int, checkpoint_id: int, status: str, expected_status: str = ""
+    ) -> int: ...
 
     # 创建人工审批单记录
     async def create_approval(self, session: AsyncSession, approval: AgentApproval) -> AgentApproval: ...
@@ -214,13 +219,17 @@ class SQLRepository:
         await session.flush()
         return msg
 
-    # 按时间升序查询会话历史消息
-    async def list_messages(self, session: AsyncSession, tenant_id: int, session_id: int) -> list[ChatMessage]:
-        stmt = (
-            select(ChatMessage)
-            .where(ChatMessage.tenant_id == tenant_id, ChatMessage.session_id == session_id)
-            .order_by(ChatMessage.created_at.asc(), ChatMessage.id.asc())
-        )
+    # 按时间升序查询会话历史消息，可从压缩边界之后读取或限制只取最近几条
+    async def list_messages(
+        self, session: AsyncSession, tenant_id: int, session_id: int, after_id: int = 0, limit: int = 0
+    ) -> list[ChatMessage]:
+        stmt = select(ChatMessage).where(ChatMessage.tenant_id == tenant_id, ChatMessage.session_id == session_id)
+        if after_id > 0:
+            stmt = stmt.where(ChatMessage.id > after_id)
+        if limit > 0:
+            stmt = stmt.order_by(ChatMessage.created_at.desc(), ChatMessage.id.desc()).limit(limit)
+            return list(reversed((await session.execute(stmt)).scalars().all()))
+        stmt = stmt.order_by(ChatMessage.created_at.asc(), ChatMessage.id.asc())
         return list((await session.execute(stmt)).scalars().all())
 
     # 删除会话下全部消息
@@ -246,16 +255,19 @@ class SQLRepository:
         )
         return (await session.execute(stmt)).scalar_one_or_none()
 
-    # 更新检查点状态
+    # 更新检查点状态，可要求当前状态与预期一致，返回受影响行数
     async def update_checkpoint_status(
-        self, session: AsyncSession, tenant_id: int, checkpoint_id: int, status: str
-    ) -> None:
+        self, session: AsyncSession, tenant_id: int, checkpoint_id: int, status: str, expected_status: str = ""
+    ) -> int:
         stmt = (
             update(AgentCheckpoint)
             .where(AgentCheckpoint.tenant_id == tenant_id, AgentCheckpoint.id == checkpoint_id)
             .values(status=status, updated_at=datetime.now(timezone.utc))
         )
-        await session.execute(stmt)
+        if expected_status:
+            stmt = stmt.where(AgentCheckpoint.status == expected_status)
+        res = await session.execute(stmt)
+        return int(res.rowcount or 0)
 
     # 创建人工审批单记录
     async def create_approval(self, session: AsyncSession, approval: AgentApproval) -> AgentApproval:
@@ -430,11 +442,12 @@ class SQLRepository:
         self, session: AsyncSession, tenant_id: int, user_id: int, vector: list[float], query_text: str, limit: int
     ) -> list[tuple[UserMemory, float]]:
         vec_literal = "[" + ",".join(f"{v:.6f}" for v in vector) + "]"
+        tsq = " | ".join(extract_keyword_query_terms(query_text)) or None
         sql = text(
             """
             SELECT id,
                    (0.7 * COALESCE(1.0 - (embedding <=> CAST(:vec AS vector)), 0.0)
-                    + 0.3 * LEAST(1.0, COALESCE(ts_rank_cd(tsv, plainto_tsquery('simple', :q))::float8, 0.0))) AS score
+                    + 0.3 * LEAST(1.0, COALESCE(ts_rank_cd(tsv, to_tsquery('simple', :tsq), 1)::float8, 0.0))) AS score
             FROM user_memories
             WHERE tenant_id = :tenant_id
               AND user_id = :user_id
@@ -447,14 +460,20 @@ class SQLRepository:
         )
         rows = (
             await session.execute(
-                sql, {"tenant_id": tenant_id, "user_id": user_id, "vec": vec_literal, "q": query_text, "limit": limit}
+                sql, {"tenant_id": tenant_id, "user_id": user_id, "vec": vec_literal, "tsq": tsq, "limit": limit}
             )
         ).mappings().all()
         if not rows:
             return []
         ids = [int(r["id"]) for r in rows]
         score_map = {int(r["id"]): float(r["score"] or 0.0) for r in rows}
-        stmt = select(UserMemory).where(UserMemory.id.in_(ids))
+        stmt = select(UserMemory).where(
+            UserMemory.tenant_id == tenant_id,
+            UserMemory.user_id == user_id,
+            UserMemory.status == "active",
+            UserMemory.confirmed.is_(True),
+            UserMemory.id.in_(ids),
+        )
         items = {m.id: m for m in (await session.execute(stmt)).scalars().all()}
         return [(items[mid], score_map[mid]) for mid in ids if mid in items]
 

@@ -57,6 +57,12 @@ class Repository(Protocol):
     # 删除 MCP 端点记录
     async def delete_mcp_endpoint(self, session: AsyncSession, tenant_id: int, endpoint_id: int) -> int: ...
 
+    # 删除指定租户下全部用户记录
+    async def delete_users_by_tenant(self, session: AsyncSession, tenant_id: int) -> int: ...
+
+    # 按主键删除租户记录
+    async def delete_tenant_by_id(self, session: AsyncSession, tenant_id: int) -> int: ...
+
 
 class SQLRepository:
     # 按主键查询租户记录
@@ -147,5 +153,17 @@ class SQLRepository:
     # 删除 MCP 端点记录
     async def delete_mcp_endpoint(self, session: AsyncSession, tenant_id: int, endpoint_id: int) -> int:
         stmt = delete(MCPEndpoint).where(MCPEndpoint.tenant_id == tenant_id, MCPEndpoint.id == endpoint_id)
+        res = await session.execute(stmt)
+        return int(res.rowcount or 0)
+
+    # 删除指定租户下全部用户记录
+    async def delete_users_by_tenant(self, session: AsyncSession, tenant_id: int) -> int:
+        stmt = delete(User).where(User.tenant_id == tenant_id)
+        res = await session.execute(stmt)
+        return int(res.rowcount or 0)
+
+    # 按主键删除租户记录
+    async def delete_tenant_by_id(self, session: AsyncSession, tenant_id: int) -> int:
+        stmt = delete(Tenant).where(Tenant.id == tenant_id)
         res = await session.execute(stmt)
         return int(res.rowcount or 0)

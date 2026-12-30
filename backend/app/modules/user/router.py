@@ -4,6 +4,8 @@ from app.bootstrap.dependencies import CurrentAuth, get_current_auth, get_user_s
 from app.modules.user.schemas import (
     AuthResultSchema,
     LoginReq,
+    MCPClientConfigReq,
+    MCPClientConfigSchema,
     MCPEndpointCreatedSchema,
     MCPEndpointReq,
     MCPEndpointSchema,
@@ -19,6 +21,7 @@ auth_public = APIRouter(prefix="/auth")
 auth_private = APIRouter(prefix="/auth", dependencies=[Depends(get_current_auth)])
 tenant_router = APIRouter(prefix="/tenant", dependencies=[Depends(get_current_auth)])
 mcp_router = APIRouter(prefix="/mcp/endpoints", dependencies=[Depends(get_current_auth)])
+mcp_client_router = APIRouter(prefix="/mcp/clients", dependencies=[Depends(get_current_auth)])
 
 
 # 用户注册接口：创建账号或独立工作空间并返回访问令牌
@@ -111,7 +114,27 @@ async def delete_mcp_endpoint(
     return ok(None)
 
 
+# 获取当前租户外部 Streamable HTTP MCP 客户端配置接口（仅管理员，密钥脱敏）
+@mcp_client_router.get("")
+async def get_mcp_client_config(
+    auth: CurrentAuth = Depends(get_current_auth),
+    svc: UserService = Depends(get_user_service),
+) -> Response[MCPClientConfigSchema]:
+    return ok(await svc.get_mcp_client_config(auth.tenant_id, auth.role))
+
+
+# 更新当前租户外部 Streamable HTTP MCP 客户端白名单、超时与审批配置接口（仅管理员）
+@mcp_client_router.put("")
+async def update_mcp_client_config(
+    req: MCPClientConfigReq,
+    auth: CurrentAuth = Depends(get_current_auth),
+    svc: UserService = Depends(get_user_service),
+) -> Response[MCPClientConfigSchema]:
+    return ok(await svc.update_mcp_client_config(auth.tenant_id, auth.role, req))
+
+
 router.include_router(auth_public)
 router.include_router(auth_private)
 router.include_router(tenant_router)
 router.include_router(mcp_router)
+router.include_router(mcp_client_router)

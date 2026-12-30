@@ -48,7 +48,9 @@ class AgentCheckpoint(Base):
     session_id: Mapped[int] = mapped_column(BigInteger, nullable=False, comment="逻辑外键，关联 chat_sessions.id")
     trace_id: Mapped[int] = mapped_column(BigInteger, nullable=False, comment="逻辑外键，关联 agent_traces.id")
     approval_id: Mapped[int] = mapped_column(BigInteger, nullable=False, comment="逻辑外键，关联 agent_approvals.id")
-    status: Mapped[str] = mapped_column(Text, nullable=False, default="paused", comment="检查点状态：paused、resumed 或 expired")
+    status: Mapped[str] = mapped_column(
+        Text, nullable=False, default="paused", comment="检查点状态：paused、resuming、resumed、failed 或 expired"
+    )
     iteration: Mapped[int] = mapped_column(Integer, nullable=False, default=1, comment="暂停时的 ReAct 迭代轮次")
     payload: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict, comment="序列化运行上下文与待审批调用")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now(), comment="创建时间")

@@ -41,6 +41,7 @@ def make_lifespan(settings_override: Settings | None = None):
         finally:
             if settings.embedded_worker:
                 await consumers.stop()
+            await container.chat_service.aclose()
             await redis.aclose()
             await engine.dispose()
 
