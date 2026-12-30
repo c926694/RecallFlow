@@ -104,8 +104,20 @@ cd frontend && npm ci && npm run dev
 # 运行全部真实基础设施与模型集成测试
 make test
 
-# 运行本地命令行离线基准评测
-cd backend && uv run python -m app.cli.eval --mode retrieval_only --top-k 5
+# 运行本地命令行离线基准评测（支持 standard 12题 / large 54题 / wiki_rag 36题三组对照）
+cd backend && uv run python -m app.cli.eval --suite standard --mode retrieval_only --top-k 5
+cd backend && uv run python -m app.cli.eval --suite large --mode retrieval_only --top-k 5 --output .scratch/bench/large-54.json
+cd backend && uv run python -m app.cli.eval --suite wiki_rag --top-k 5 --output .scratch/bench/wiki-rag.json
+
+# 运行海量长文档混合候选池独立压力评测（真实入库搜索，含11篇真实长文档/240页PDF + Wiki + 可配置合成近似干扰长文，默认自动清理临时租户）
+# 小规模冒烟验证（支持 --concurrencies 一次入库多档并发、--snowflake-node-id 显式指定雪花节点避免与服务/测试冲突）：
+cd backend && uv run python -m app.cli.stress_eval --synthetic-docs 40 --sections-per-doc 8 --synthetic-wiki-pages 20 --concurrencies 1,4 --rounds 2 --top-k 5 --output .scratch/bench/scale-stress-smoke.json
+
+# 大规模千篇级数万子块多档并发压测（>=1000篇合成干扰长文 + 11篇真实长文档 + Wiki 一次入库、1/4/8 三档并发分开输出，结束后自动清理）：
+cd backend && uv run python -m app.cli.stress_eval --synthetic-docs 1000 --sections-per-doc 10 --synthetic-wiki-pages 60 --concurrencies 1,4,8 --rounds 2 --top-k 5 --ingest-concurrency 4 --output .scratch/bench/scale-stress-1000.json
+
+# 可选：使用环境变量 DeepSeek 执行跨来源题有/无 Wiki 在线回答与 Token Usage 对照（密钥不落库/文件/日志）
+cd backend && DEEPSEEK_API_KEY=sk-... uv run python -m app.cli.eval --suite wiki_rag --online-deepseek-compare --online-limit 4
 
 # 前端类型检查与生产构建
 make frontend-build

@@ -14,6 +14,7 @@
 | `GET` | `/api/v1/tenant/runtime-status` | 查询当前租户实际生效的模型运行时状态 |
 | `POST` / `GET` | `/api/v1/mcp/endpoints` | 创建（一次性返回明文 API Key）或列出 MCP 端点 |
 | `PUT` / `DELETE` | `/api/v1/mcp/endpoints/{endpoint_id}` | 更新或删除 MCP 端点 |
+| `GET` / `PUT` | `/api/v1/mcp/clients` | 读取（脱敏，含 `deployment_enabled` 状态）或更新外部 Streamable HTTP MCP 客户端配置（仅管理员；受部署级硬开关 `MCP_CLIENT_ENABLED` 与显式主机白名单 `MCP_CLIENT_ALLOWED_HOSTS` 约束，更换 URL 不复用旧密钥） |
 | `POST` | `/mcp/{endpoint_id}` | Streamable HTTP JSON-RPC 2.0 MCP 协议端点（`X-API-Key` 或 `Bearer` 认证） |
 
 ## 2. 知识库、文档 L0/L1/L2 与 Wiki 协同
@@ -28,7 +29,7 @@
 | `POST` | `/api/v1/documents/{doc_id}/retry` | 重试失败文档入库 |
 | `GET` | `/api/v1/documents/{doc_id}/chunks` | 查看文档 L2 父子分片列表 |
 | `PUT` | `/api/v1/chunks/{chunk_id}` | 在线修正分片正文并增量重算向量与全文索引 |
-| `POST` | `/api/v1/kbs/{kb_id}/search` | 调试混合/向量/关键词检索、改写查询与重排名次变化 |
+| `POST` | `/api/v1/kbs/{kb_id}/search` | 调试混合/向量/关键词检索、改写查询、重排名次变化，以及可选文档 + Wiki 同库一跳双链融合（`include_wiki`、`expand_wiki_links`） |
 | `GET` / `POST` | `/api/v1/kbs/{kb_id}/wiki/pages` | 列出或创建 Wiki 协同页面 |
 | `GET` / `PUT` / `DELETE` | `/api/v1/kbs/{kb_id}/wiki/pages/{slug}` | 获取详情与反向链接、乐观锁更新（冲突码 `30101`）或删除页面 |
 | `GET` / `POST` | `/api/v1/kbs/{kb_id}/wiki/pages/{slug}/revisions` · `/rollback` | 查看历史快照与版本回滚 |
@@ -57,5 +58,12 @@
 | --- | --- | --- |
 | `POST` / `GET` / `DELETE` | `/api/v1/eval/datasets` · `/{dataset_id}` | 管理评测数据集 |
 | `POST` | `/api/v1/eval/datasets/seed-benchmark` | 一键导入企业语料与 12 题基准评测集 |
+| `POST` | `/api/v1/eval/datasets/seed-large-benchmark` | 一键导入 11 篇大规模真实企业文档语料与 54 题基准评测集 |
 | `POST` | `/api/v1/eval/datasets/{dataset_id}/run` | 运行 `retrieval_only` 或 `full_pipeline` 三层评测，可选传入 `baseline_run_id` 生成基线差异报告 |
 | `GET` | `/api/v1/eval/runs` · `/{run_id}` | 查询历史评测运行记录与逐条用例详情 |
+
+### 命令行独立基准评测入口（`app.cli.eval`）
+
+- 12 题 / 54 题传统基准：`cd backend && uv run python -m app.cli.eval --suite standard|large --mode retrieval_only --top-k 5`
+- 36 题版本化多库文档 + Wiki 三组对照基准（隔离测试租户，输出可复现 JSON）：`cd backend && uv run python -m app.cli.eval --suite wiki_rag --top-k 5 --output .scratch/wiki_rag_report.json`
+- 可选环境变量 DeepSeek 跨来源有/无 Wiki 在线回答与 Usage 对照（密钥仅驻留进程内存，不写数据库、文件或日志）：`cd backend && DEEPSEEK_API_KEY=sk-... uv run python -m app.cli.eval --suite wiki_rag --online-deepseek-compare --online-limit 4`
