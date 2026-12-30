@@ -93,6 +93,8 @@ class SearchKBReq(BaseModel):
     rerank: bool | None = None
     history: list[str] = Field(default_factory=list)
     enable_rewrite: bool = False
+    include_wiki: bool = True
+    expand_wiki_links: bool = True
 
 
 class WikiPageCreateReq(BaseModel):

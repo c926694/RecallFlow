@@ -58,9 +58,10 @@ class Document(Base):
 
 class DocumentChunk(Base):
     __tablename__ = "document_chunks"
+    __table_args__ = {"postgresql_partition_by": "LIST (tenant_id)"}
 
+    tenant_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, comment="逻辑外键，关联 tenants.id")
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, comment="分片唯一标识")
-    tenant_id: Mapped[int] = mapped_column(BigInteger, nullable=False, comment="逻辑外键，关联 tenants.id")
     kb_id: Mapped[int] = mapped_column(BigInteger, nullable=False, comment="逻辑外键，关联 knowledge_bases.id")
     doc_id: Mapped[int] = mapped_column(BigInteger, nullable=False, comment="逻辑外键，关联 documents.id")
     parent_chunk_id: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, comment="父分片逻辑外键，父分片为 0")

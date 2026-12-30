@@ -1,3 +1,5 @@
+import asyncio
+from functools import partial
 import hashlib
 from typing import Any, Protocol
 
@@ -12,7 +14,14 @@ from app.core.rag.parser.registry import ParserRegistry
 from app.core.rag.retrieval.engine import RetrievalEngine
 from app.core.rag.retrieval.fusion import KBWeightConfig
 from app.core.rag.retrieval.rewriter import QueryRewriter
-from app.core.rag.types import ChunkHit, ParentChunkRecord, SearchMode, SearchRequest, SearchResult
+from app.core.rag.retrieval.wiki import (
+    KBWikiIndex,
+    WikiIndexCache,
+    build_kb_wiki_index,
+    fuse_document_and_wiki_contexts,
+    search_and_expand_wiki,
+)
+from app.core.rag.types import ChunkHit, ParentChunkRecord, SearchMode, SearchRequest, SearchResult, WikiPageRecord
 from app.infra.llm.resolver import ResolvedProviders
 from app.infra.logger import logger
 from app.infra.mq.events import TOPIC_DOC_INGEST, DocIngestEvent
@@ -47,6 +56,19 @@ MAX_UPLOAD_BYTES = 32 * 1024 * 1024
 class TenantProviderReader(Protocol):
     # 按租户解析当前生效的模型服务提供方
     async def resolve_providers(self, tenant_id: int, override_embedding_model: str = "") -> ResolvedProviders: ...
+
+
+class ChunkPartitionManager:
+    def __init__(self, repo: Repository) -> None:
+        self._repo = repo
+
+    # 在调用方事务内建立租户分区，使租户记录与分区原子提交
+    async def ensure_tenant_chunk_partition(self, session: AsyncSession, tenant_id: int) -> None:
+        await self._repo.ensure_tenant_chunk_partition(session, tenant_id)
+
+    # 在调用方事务内删除租户分区
+    async def drop_tenant_chunk_partition(self, session: AsyncSession, tenant_id: int) -> None:
+        await self._repo.drop_tenant_chunk_partition(session, tenant_id)
 
 
 class _RetrievalStoreAdapter:
@@ -86,6 +108,7 @@ class KnowledgeService:
         storage: ObjectStorage,
         mq: MQProducer,
         providers: TenantProviderReader,
+        wiki_cache: WikiIndexCache | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._repo = repo
@@ -93,11 +116,13 @@ class KnowledgeService:
         self._mq = mq
         self._providers = providers
         self._retrieval = RetrievalEngine(_RetrievalStoreAdapter(session_factory, repo))
+        self._wiki_cache = wiki_cache if wiki_cache is not None else WikiIndexCache()
 
     async def create_kb(self, tenant_id: int, user_id: int, req: KnowledgeBaseReq) -> KnowledgeBaseSchema:
-        # 1. 构造知识库实体并写入数据库
+        # 1. 确保租户分区就绪，再写入知识库记录
         emb_model = req.embedding_model.strip() or "local-hash-384"
         async with within_transaction(self._session_factory) as session:
+            await self._repo.ensure_tenant_chunk_partition(session, tenant_id)
             kb = await self._repo.create_kb(
                 session,
                 KnowledgeBase(
@@ -164,6 +189,8 @@ class KnowledgeService:
             # 2. 若可见范围变更则同步更新全部分片的权限字段
             if visibility_changed:
                 await self._repo.sync_chunk_visibility(session, tenant_id, kb.id, kb.visibility)
+        # 3. 主动失效该知识库 Wiki 索引缓存，防止权限或元数据变更残留
+        self._wiki_cache.invalidate(tenant_id, kb_id)
         return await self.get_kb(tenant_id, user_id, kb_id)
 
     async def delete_kb(self, tenant_id: int, user_id: int, user_role: str, kb_id: int) -> None:
@@ -176,13 +203,15 @@ class KnowledgeService:
                 raise BizError(CODE_FORBIDDEN)
             docs = await self._repo.list_docs_by_kb(session, tenant_id, kb_id)
 
-        # 2. 在事务内删除分片、文档与知识库主记录
+        # 2. 在事务内删除分片、文档、Wiki 页面与知识库主记录
         async with within_transaction(self._session_factory) as session:
+            await self._repo.delete_wiki_by_kb(session, tenant_id, kb_id)
             await self._repo.delete_chunks_by_kb(session, tenant_id, kb_id)
             await self._repo.delete_docs_by_kb(session, tenant_id, kb_id)
             await self._repo.delete_kb(session, tenant_id, kb_id)
 
-        # 3. 事务提交后再清理对象存储文件
+        # 3. 失效知识库 Wiki 索引缓存并在事务提交后清理对象存储文件
+        self._wiki_cache.invalidate(tenant_id, kb_id)
         for doc in docs:
             try:
                 await self._storage.delete(doc.storage_key)
@@ -358,6 +387,7 @@ class KnowledgeService:
                 )
 
             async with within_transaction(self._session_factory) as session:
+                await self._repo.ensure_tenant_chunk_partition(session, tenant_id)
                 await self._repo.delete_chunks_by_doc(session, tenant_id, doc_id)
                 await self._repo.insert_chunks(session, rows)
                 await self._repo.update_doc_fields(
@@ -507,16 +537,16 @@ class KnowledgeService:
         self,
         tenant_id: int,
         user_id: int,
-        kb_ids: list[int],
+        kb_ids: list[int] | None,
         req: SearchRequest,
     ) -> SearchResult:
-        # 1. 查询授权范围内的知识库配置
-        async with self._session_factory() as session:
-            kbs = (
-                await self._repo.list_visible_kbs_by_ids(session, tenant_id, user_id, kb_ids)
-                if kb_ids
-                else await self._repo.list_visible_kbs(session, tenant_id, user_id)
-            )
+        # 1. 并发读取授权知识库与租户默认模型（显式空范围直接返回）
+        if kb_ids is not None and len(kb_ids) == 0:
+            return SearchResult()
+        kbs, base_providers = await asyncio.gather(
+            self.list_visible_kbs_raw(tenant_id, user_id, kb_ids),
+            self._providers.resolve_providers(tenant_id),
+        )
         if not kbs:
             return SearchResult()
 
@@ -534,17 +564,17 @@ class KnowledgeService:
             for kb in kbs
         }
 
-        # 2. 按各知识库模型解析 Embedding、Rerank 与可选查询改写器
-        base_providers = await self._providers.resolve_providers(tenant_id)
-        embedder_by_model: dict[str, Any] = {}
+        # 2. 按各知识库模型解析 Embedding、Rerank 与可选查询改写器（复用默认模型实例避免重复查库）
+        embedder_by_model: dict[str, Any] = {base_providers.embedding_model: base_providers.embedding}
         for kb in kbs:
             if kb.embedding_model not in embedder_by_model:
                 p = await self._providers.resolve_providers(tenant_id, override_embedding_model=kb.embedding_model)
                 embedder_by_model[kb.embedding_model] = p.embedding
         rewriter = QueryRewriter(chat=base_providers.chat, enabled=base_providers.chat_configured)
 
-        # 3. 执行多路并发混合检索、RRF 融合、重排与父块回溯
-        return await self._retrieval.search(
+        # 3. 并发执行文档混合重排检索与授权知识库 Wiki 特征/双链索引加载（均受租户与权限边界约束）
+        authorized_kb_ids = [kb.id for kb in kbs]
+        retrieval_coro = self._retrieval.search(
             tenant_id=tenant_id,
             user_id=user_id,
             kb_configs=kb_configs,
@@ -553,6 +583,99 @@ class KnowledgeService:
             reranker=base_providers.rerank,
             rewriter=rewriter,
         )
+        if req.include_wiki:
+            result, wiki_indexes = await asyncio.gather(
+                retrieval_coro,
+                self._load_authorized_wiki_indexes(tenant_id, authorized_kb_ids),
+            )
+        else:
+            result = await retrieval_coro
+            wiki_indexes = {}
+
+        # 4. 在已授权知识库内基于预建索引执行 Wiki 检索与同库一跳双向链接扩展，并与文档结果去重融合
+        if req.include_wiki and wiki_indexes:
+            effective_top_k = req.top_k if req.top_k > 0 else max(cfg.rerank_top_k for cfg in kb_configs.values())
+            wiki_queries = result.trace.rewritten_queries or [req.query.strip()]
+            kb_names = {kb.id: kb.name for kb in kbs}
+            wiki_search = partial(
+                search_and_expand_wiki,
+                queries=wiki_queries,
+                pages=(),
+                kb_names=kb_names,
+                top_k=effective_top_k,
+                expand_links=req.expand_wiki_links,
+                max_neighbors=req.max_wiki_neighbors,
+                kb_indexes=wiki_indexes,
+            )
+            if sum(index.page_count for index in wiki_indexes.values()) >= 20:
+                wiki_blocks, direct_trace, expanded_trace = await asyncio.to_thread(wiki_search)
+            else:
+                wiki_blocks, direct_trace, expanded_trace = wiki_search()
+            result.trace.wiki_hits = direct_trace
+            result.trace.wiki_expanded_hits = expanded_trace
+            if wiki_blocks:
+                result.contexts = fuse_document_and_wiki_contexts(result.contexts, wiki_blocks, effective_top_k)
+                result.citations = [b.citation for b in result.contexts]
+
+        return result
+
+    async def _load_authorized_wiki_indexes(
+        self, tenant_id: int, authorized_kb_ids: list[int]
+    ) -> dict[int, KBWikiIndex]:
+        # 1. 先查单表聚合签名验证缓存新鲜度（覆盖编辑、取消发布、删除与多实例并发修改）
+        if not authorized_kb_ids:
+            return {}
+        async with self._session_factory() as session:
+            signatures = await self._repo.get_published_wiki_signatures(session, tenant_id, authorized_kb_ids)
+
+        indexes: dict[int, KBWikiIndex] = {}
+        missing_kb_ids: list[int] = []
+        for kb_id in authorized_kb_ids:
+            sig = signatures.get(kb_id)
+            if sig is None or sig[0] <= 0:
+                self._wiki_cache.invalidate(tenant_id, kb_id)
+                continue
+            cached = self._wiki_cache.get(tenant_id, kb_id, expected_signature=sig)
+            if cached is not None:
+                indexes[kb_id] = cached
+            else:
+                missing_kb_ids.append(kb_id)
+
+        if not missing_kb_ids:
+            return indexes
+
+        # 2. 仅回源加载未命中或已过期的知识库已发布 Wiki 页面并构建单库特征与双链索引
+        async with self._session_factory() as session:
+            wiki_rows = await self._repo.list_published_wiki_pages_by_kbs(session, tenant_id, missing_kb_ids)
+
+        grouped: dict[int, list[WikiPageRecord]] = {}
+        for p in wiki_rows:
+            grouped.setdefault(p.kb_id, []).append(
+                WikiPageRecord(
+                    id=p.id,
+                    kb_id=p.kb_id,
+                    slug=p.slug,
+                    title=p.title,
+                    folder_path=p.folder_path,
+                    summary=p.summary,
+                    content=p.content,
+                    outbound_links=list(p.outbound_links or []),
+                    source_doc_ids=[str(x) for x in (p.source_doc_ids or [])],
+                    status=p.status,
+                    version=p.version,
+                )
+            )
+
+        for kb_id in missing_kb_ids:
+            records = grouped.get(kb_id, [])
+            if not records:
+                self._wiki_cache.invalidate(tenant_id, kb_id)
+                continue
+            sig = signatures.get(kb_id, ())
+            idx = build_kb_wiki_index(tenant_id=tenant_id, kb_id=kb_id, pages=records, signature=sig)
+            self._wiki_cache.put(tenant_id, kb_id, idx)
+            indexes[kb_id] = idx
+        return indexes
 
     async def search_kb_endpoint(self, tenant_id: int, user_id: int, kb_id: int, req: SearchKBReq) -> dict[str, Any]:
         async with self._session_factory() as session:
@@ -570,6 +693,8 @@ class KnowledgeService:
                 rerank=req.rerank,
                 history=req.history,
                 enable_rewrite=req.enable_rewrite,
+                include_wiki=req.include_wiki,
+                expand_wiki_links=req.expand_wiki_links,
             ),
         )
         return {
@@ -583,6 +708,45 @@ class KnowledgeService:
             if kb_ids:
                 return await self._repo.list_visible_kbs_by_ids(session, tenant_id, user_id, kb_ids)
             return await self._repo.list_visible_kbs(session, tenant_id, user_id)
+
+    # 为直接调用知识库服务的场景预建租户分区
+    async def ensure_tenant_chunk_partition(self, tenant_id: int) -> None:
+        async with within_transaction(self._session_factory) as session:
+            await self._repo.ensure_tenant_chunk_partition(session, tenant_id)
+
+    # 删除指定租户的文档分片分区
+    async def drop_tenant_chunk_partition(self, tenant_id: int) -> None:
+        async with within_transaction(self._session_factory) as session:
+            await self._repo.drop_tenant_chunk_partition(session, tenant_id)
+
+    # 批量入库后刷新分片统计信息，供压测各档位复用
+    async def analyze_document_chunks(self, tenant_id: int | None = None) -> None:
+        async with within_transaction(self._session_factory) as session:
+            await self._repo.analyze_document_chunks(session, tenant_id)
+
+    async def get_visible_pool_stats(self, tenant_id: int, user_id: int) -> dict[str, int]:
+        # 统计当前用户实际可见的检索候选池真实数据库规模（文档、父块、子块与已发布 Wiki 页）
+        async with self._session_factory() as session:
+            kbs = await self._repo.list_visible_kbs(session, tenant_id, user_id)
+            kb_ids = [kb.id for kb in kbs]
+            if not kb_ids:
+                return {
+                    "visible_kb_count": 0,
+                    "visible_doc_count": 0,
+                    "visible_parent_chunk_count": 0,
+                    "visible_child_chunk_count": 0,
+                    "visible_published_wiki_count": 0,
+                }
+            doc_counts = await self._repo.count_docs_by_kb_ids(session, tenant_id, kb_ids)
+            chunk_types = await self._repo.count_chunk_types_by_kb_ids(session, tenant_id, kb_ids)
+            wiki_sigs = await self._repo.get_published_wiki_signatures(session, tenant_id, kb_ids)
+        return {
+            "visible_kb_count": len(kb_ids),
+            "visible_doc_count": sum(doc_counts.values()),
+            "visible_parent_chunk_count": chunk_types.get("parent", 0),
+            "visible_child_chunk_count": chunk_types.get("child", 0),
+            "visible_published_wiki_count": sum(sig[0] for sig in wiki_sigs.values()),
+        }
 
     async def list_ready_documents(self, tenant_id: int, kb_ids: list[int], keyword: str = "") -> list[Document]:
         async with self._session_factory() as session:

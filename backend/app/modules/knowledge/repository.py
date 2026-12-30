@@ -1,10 +1,11 @@
 from datetime import datetime, timezone
-import re
 from typing import Any, Protocol
 
 from sqlalchemy import delete, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.common.tenant import DEFAULT_TENANT_ID
+from app.common.text import extract_keyword_query_terms
 from app.core.rag.types import ChunkHit, ParentChunkRecord
 from app.modules.knowledge.models import Document, DocumentChunk, KnowledgeBase, WikiIssue, WikiPage, WikiRevision
 
@@ -39,6 +40,9 @@ class Repository(Protocol):
     # 统计各知识库的分片数量
     async def count_chunks_by_kb_ids(self, session: AsyncSession, tenant_id: int, kb_ids: list[int]) -> dict[int, int]: ...
 
+    # 按分片类型（parent/child）统计指定知识库集合内的总分片规模
+    async def count_chunk_types_by_kb_ids(self, session: AsyncSession, tenant_id: int, kb_ids: list[int]) -> dict[str, int]: ...
+
     # 同步知识库可见范围到该库下全部文档分片
     async def sync_chunk_visibility(self, session: AsyncSession, tenant_id: int, kb_id: int, visibility: str) -> None: ...
 
@@ -68,6 +72,12 @@ class Repository(Protocol):
 
     # 删除知识库下全部文档记录
     async def delete_docs_by_kb(self, session: AsyncSession, tenant_id: int, kb_id: int) -> None: ...
+
+    # 幂等创建租户文档分片分区及其本地索引
+    async def ensure_tenant_chunk_partition(self, session: AsyncSession, tenant_id: int) -> None: ...
+
+    # 删除非默认租户的分片分区及本地索引
+    async def drop_tenant_chunk_partition(self, session: AsyncSession, tenant_id: int) -> None: ...
 
     # 批量插入分片（含 tsvector 计算）
     async def insert_chunks(self, session: AsyncSession, chunks: list[tuple[DocumentChunk, str]]) -> None: ...
@@ -107,6 +117,9 @@ class Repository(Protocol):
         self, session: AsyncSession, tenant_id: int, user_id: int, kb_ids: list[int], query_text: str, limit: int
     ) -> list[ChunkHit]: ...
 
+    # 优先刷新指定租户的分片统计信息，分区不存在时刷新父表
+    async def analyze_document_chunks(self, session: AsyncSession, tenant_id: int | None = None) -> None: ...
+
     # 按父分片 ID 列表批量查询可见父分片
     async def find_parents_by_ids(
         self, session: AsyncSession, tenant_id: int, user_id: int, kb_ids: list[int], parent_ids: list[int]
@@ -125,6 +138,19 @@ class Repository(Protocol):
     async def list_wiki_pages(
         self, session: AsyncSession, tenant_id: int, kb_id: int, query: str = "", page_type: str = "", folder_path: str = "", offset: int = 0, limit: int = 50
     ) -> list[WikiPage]: ...
+
+    # 批量查询多知识库下的已发布 Wiki 页面（单表检索，供文档与 Wiki 融合召回使用）
+    async def list_published_wiki_pages_by_kbs(
+        self, session: AsyncSession, tenant_id: int, kb_ids: list[int], limit: int = 2000
+    ) -> list[WikiPage]: ...
+
+    # 批量查询多知识库下已发布 Wiki 页面的版本聚合签名（供有界索引缓存一致性校验）
+    async def get_published_wiki_signatures(
+        self, session: AsyncSession, tenant_id: int, kb_ids: list[int]
+    ) -> dict[int, tuple[int, int, int, str]]: ...
+
+    # 删除知识库下全部 Wiki 页面、历史快照与协同问题单
+    async def delete_wiki_by_kb(self, session: AsyncSession, tenant_id: int, kb_id: int) -> None: ...
 
     # 删除 Wiki 页面
     async def delete_wiki_page(self, session: AsyncSession, tenant_id: int, kb_id: int, slug: str) -> int: ...
@@ -230,6 +256,17 @@ class SQLRepository:
         )
         return {int(row[0]): int(row[1]) for row in (await session.execute(stmt)).all()}
 
+    # 按分片类型（parent/child）统计指定知识库集合内的总分片规模
+    async def count_chunk_types_by_kb_ids(self, session: AsyncSession, tenant_id: int, kb_ids: list[int]) -> dict[str, int]:
+        if not kb_ids:
+            return {}
+        stmt = (
+            select(DocumentChunk.chunk_type, func.count(DocumentChunk.id))
+            .where(DocumentChunk.tenant_id == tenant_id, DocumentChunk.kb_id.in_(kb_ids))
+            .group_by(DocumentChunk.chunk_type)
+        )
+        return {str(row[0]): int(row[1]) for row in (await session.execute(stmt)).all()}
+
     # 同步知识库可见范围到该库下全部文档分片
     async def sync_chunk_visibility(self, session: AsyncSession, tenant_id: int, kb_id: int, visibility: str) -> None:
         stmt = (
@@ -304,6 +341,31 @@ class SQLRepository:
     # 删除知识库下全部文档记录
     async def delete_docs_by_kb(self, session: AsyncSession, tenant_id: int, kb_id: int) -> None:
         await session.execute(delete(Document).where(Document.tenant_id == tenant_id, Document.kb_id == kb_id))
+
+    # 幂等创建租户文档分片分区及其本地索引
+    async def ensure_tenant_chunk_partition(self, session: AsyncSession, tenant_id: int) -> None:
+        part_name = _chunk_partition_name(tenant_id)
+        qualified_name, exists = await _get_chunk_partition(session, part_name)
+        if exists:
+            return
+        await session.execute(text("SELECT pg_advisory_xact_lock(hashtext(:part_name))"), {"part_name": part_name})
+        # 另一个事务可能已在等待锁期间提交分区，避免再次锁定父表。
+        if await session.scalar(text("SELECT to_regclass(:qualified_name) IS NOT NULL"), {"qualified_name": qualified_name}):
+            return
+        await session.execute(
+            text(
+                f"CREATE TABLE IF NOT EXISTS {qualified_name} "
+                f"PARTITION OF document_chunks FOR VALUES IN ({int(tenant_id)})"
+            )
+        )
+
+    # 删除非默认租户的分片分区及本地索引
+    async def drop_tenant_chunk_partition(self, session: AsyncSession, tenant_id: int) -> None:
+        part_name = _chunk_partition_name(tenant_id)
+        if tenant_id == DEFAULT_TENANT_ID:
+            raise ValueError("不能删除默认租户的文档分片分区")
+        qualified_name, _ = await _get_chunk_partition(session, part_name)
+        await session.execute(text(f"DROP TABLE IF EXISTS {qualified_name}"))
 
     # 批量插入分片（含 tsvector 计算）
     async def insert_chunks(self, session: AsyncSession, chunks: list[tuple[DocumentChunk, str]]) -> None:
@@ -406,11 +468,22 @@ class SQLRepository:
     ) -> list[ChunkHit]:
         if not kb_ids:
             return []
+        # 1. 在当前事务扩大近邻候选并开启迭代扫描，补足权限过滤后的有效结果
+        await session.execute(
+            text(
+                "SELECT set_config('hnsw.ef_search', :ef_search, true), "
+                "set_config('hnsw.iterative_scan', 'strict_order', true)"
+            ),
+            {"ef_search": str(max(120, min(256, limit * 4)))},
+        )
+
+        # 2. SQL 仅按距离排序以匹配 HNSW 索引，读取结果后以分片 ID 打破同分
         vec_literal = "[" + ",".join(f"{v:.6f}" for v in vector) + "]"
         sql = text(
             """
             SELECT id, kb_id, doc_id, parent_chunk_id, content, heading_path, page_num,
-                   start_offset, end_offset, (1.0 - (embedding <=> CAST(:vec AS vector))) AS score
+                   start_offset, end_offset, COALESCE(metadata->>'doc_name', '') AS doc_name,
+                   (1.0 - (embedding <=> CAST(:vec AS vector))) AS score
             FROM document_chunks
             WHERE tenant_id = :tenant_id
               AND kb_id = ANY(:kb_ids)
@@ -426,7 +499,7 @@ class SQLRepository:
                 sql, {"tenant_id": tenant_id, "kb_ids": kb_ids, "user_id": user_id, "vec": vec_literal, "limit": limit}
             )
         ).mappings().all()
-        return [
+        hits = [
             ChunkHit(
                 chunk_id=int(r["id"]),
                 kb_id=int(r["kb_id"]),
@@ -438,9 +511,12 @@ class SQLRepository:
                 start_offset=int(r["start_offset"]),
                 end_offset=int(r["end_offset"]),
                 score=float(r["score"] or 0.0),
+                doc_name=str(r["doc_name"]),
             )
             for r in rows
         ]
+        hits.sort(key=lambda h: (-round(h.score, 6), h.chunk_id))
+        return hits
 
     # PostgreSQL 全文关键词检索子分片
     async def keyword_search(
@@ -452,7 +528,8 @@ class SQLRepository:
         sql = text(
             """
             SELECT id, kb_id, doc_id, parent_chunk_id, content, heading_path, page_num,
-                   start_offset, end_offset, ts_rank_cd(tsv, to_tsquery('simple', :tsq))::float8 AS score
+                   start_offset, end_offset, COALESCE(metadata->>'doc_name', '') AS doc_name,
+                   ts_rank_cd(tsv, to_tsquery('simple', :tsq), 1)::float8 AS score
             FROM document_chunks
             WHERE tenant_id = :tenant_id
               AND kb_id = ANY(:kb_ids)
@@ -480,9 +557,19 @@ class SQLRepository:
                 start_offset=int(r["start_offset"]),
                 end_offset=int(r["end_offset"]),
                 score=float(r["score"] or 0.0),
+                doc_name=str(r["doc_name"]),
             )
             for r in rows
         ]
+
+    # 优先刷新指定租户的分片统计信息，分区不存在时刷新父表
+    async def analyze_document_chunks(self, session: AsyncSession, tenant_id: int | None = None) -> None:
+        table_name = "document_chunks"
+        if tenant_id is not None:
+            qualified_name, exists = await _get_chunk_partition(session, _chunk_partition_name(tenant_id))
+            if exists:
+                table_name = qualified_name
+        await session.execute(text(f"ANALYZE {table_name}"))
 
     # 按父分片 ID 列表批量查询可见父分片
     async def find_parents_by_ids(
@@ -575,6 +662,62 @@ class SQLRepository:
         stmt = stmt.order_by(WikiPage.folder_path.asc(), WikiPage.updated_at.desc()).offset(offset).limit(limit)
         return list((await session.execute(stmt)).scalars().all())
 
+    # 批量查询多知识库下的已发布 Wiki 页面（单表检索，供文档与 Wiki 融合召回使用）
+    async def list_published_wiki_pages_by_kbs(
+        self, session: AsyncSession, tenant_id: int, kb_ids: list[int], limit: int = 2000
+    ) -> list[WikiPage]:
+        if not kb_ids:
+            return []
+        stmt = (
+            select(WikiPage)
+            .where(
+                WikiPage.tenant_id == tenant_id,
+                WikiPage.kb_id.in_(kb_ids),
+                WikiPage.status == "published",
+            )
+            .order_by(WikiPage.updated_at.desc(), WikiPage.id.desc())
+            .limit(limit)
+        )
+        return list((await session.execute(stmt)).scalars().all())
+
+    # 批量查询多知识库下已发布 Wiki 页面的版本聚合签名（供有界索引缓存一致性校验）
+    async def get_published_wiki_signatures(
+        self, session: AsyncSession, tenant_id: int, kb_ids: list[int]
+    ) -> dict[int, tuple[int, int, int, str]]:
+        if not kb_ids:
+            return {}
+        stmt = (
+            select(
+                WikiPage.kb_id,
+                func.count(WikiPage.id),
+                func.coalesce(func.sum(WikiPage.version), 0),
+                func.coalesce(func.max(WikiPage.id), 0),
+                func.max(WikiPage.updated_at),
+            )
+            .where(
+                WikiPage.tenant_id == tenant_id,
+                WikiPage.kb_id.in_(kb_ids),
+                WikiPage.status == "published",
+            )
+            .group_by(WikiPage.kb_id)
+        )
+        rows = (await session.execute(stmt)).all()
+        return {
+            int(row[0]): (
+                int(row[1]),
+                int(row[2]),
+                int(row[3]),
+                row[4].isoformat() if row[4] is not None else "",
+            )
+            for row in rows
+        }
+
+    # 删除知识库下全部 Wiki 页面、历史快照与协同问题单
+    async def delete_wiki_by_kb(self, session: AsyncSession, tenant_id: int, kb_id: int) -> None:
+        await session.execute(delete(WikiIssue).where(WikiIssue.tenant_id == tenant_id, WikiIssue.kb_id == kb_id))
+        await session.execute(delete(WikiRevision).where(WikiRevision.tenant_id == tenant_id, WikiRevision.kb_id == kb_id))
+        await session.execute(delete(WikiPage).where(WikiPage.tenant_id == tenant_id, WikiPage.kb_id == kb_id))
+
     # 删除 Wiki 页面
     async def delete_wiki_page(self, session: AsyncSession, tenant_id: int, kb_id: int, slug: str) -> int:
         stmt = delete(WikiPage).where(WikiPage.tenant_id == tenant_id, WikiPage.kb_id == kb_id, WikiPage.slug == slug)
@@ -649,22 +792,27 @@ class SQLRepository:
         await session.execute(stmt)
 
 
-_TSQUERY_TOKEN_RE = re.compile(r"[0-9a-zA-Z\u4e00-\u9fff]+")
+def _chunk_partition_name(tenant_id: int) -> str:
+    if not isinstance(tenant_id, int) or isinstance(tenant_id, bool) or tenant_id <= 0:
+        raise ValueError("租户 ID 必须为正整数")
+    return f"document_chunks_t_{int(tenant_id)}"
 
 
-def _build_or_tsquery(query_text: str, max_terms: int = 32) -> str:
-    # 优先使用长度 >= 2 的词项（jieba 词、中文二元组与英文词），减少单字虚词对排序的噪声
-    raw_tokens = _TSQUERY_TOKEN_RE.findall(query_text.lower())
-    multi_char: list[str] = []
-    single_char: list[str] = []
-    seen: set[str] = set()
-    for tok in raw_tokens:
-        if tok in seen:
-            continue
-        seen.add(tok)
-        if len(tok) >= 2:
-            multi_char.append(tok)
-        else:
-            single_char.append(tok)
-    selected = (multi_char or single_char)[:max_terms]
-    return " | ".join(selected)
+async def _get_chunk_partition(session: AsyncSession, part_name: str) -> tuple[str, bool]:
+    # PostgreSQL 按当前 schema 引用并安全转义分区表名。
+    row = (
+        await session.execute(
+            text(
+                """
+                SELECT qualified_name, to_regclass(qualified_name) IS NOT NULL
+                FROM (SELECT format('%I.%I', current_schema(), CAST(:part_name AS text)) AS qualified_name) AS partition
+                """
+            ),
+            {"part_name": part_name},
+        )
+    ).one()
+    return row[0], row[1]
+
+
+def _build_or_tsquery(query_text: str, max_terms: int = 14) -> str:
+    return " | ".join(extract_keyword_query_terms(query_text, max_terms))

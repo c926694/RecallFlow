@@ -1,16 +1,19 @@
 import asyncio
 from typing import Protocol
 
-from app.common.text import search_text
 from app.core.rag.retrieval.context import expand_and_merge_parents
 from app.core.rag.retrieval.fusion import FusedCandidate, KBWeightConfig, rrf_fuse
 from app.core.rag.retrieval.rewriter import QueryRewriter
+from app.core.rag.retrieval.sufficiency import (
+    PreparedSufficiencyQuery,
+    assess_candidate_sufficiency,
+    prepare_sufficiency_query,
+)
 from app.core.rag.types import (
     ChunkHit,
     ParentChunkRecord,
     RankedHit,
     RerankChange,
-    RetrievalTrace,
     SearchMode,
     SearchRequest,
     SearchResult,
@@ -93,11 +96,11 @@ class RetrievalEngine:
                 if vecs:
                     group_hits = await self._store.vector_search(tenant_id, user_id, group_kb_ids, vecs[0], recall_limit)
                     hits.extend(group_hits)
-            hits.sort(key=lambda h: (-h.score, h.chunk_id))
+            hits.sort(key=lambda h: (-round(h.score, 6), h.chunk_id))
             return hits[:recall_limit]
 
         async def _kw_recall(query_str: str) -> list[ChunkHit]:
-            return await self._store.keyword_search(tenant_id, user_id, kb_ids, search_text(query_str), recall_limit)
+            return await self._store.keyword_search(tenant_id, user_id, kb_ids, query_str, recall_limit)
 
         for q in queries:
             if req.mode != SearchMode.KEYWORD:
@@ -126,26 +129,53 @@ class RetrievalEngine:
             for i, c in enumerate(candidates)
         ]
 
-        # 4. 按配置执行相关性重排并记录名次变化
-        rerank_indices: list[int] = []
+        # 4. 按配置执行相关性重排，并预计算查询特征执行通用证据充分性筛选
+        prepared_sufficiency: PreparedSufficiencyQuery = prepare_sufficiency_query(queries)
+        rerank_candidates: list[FusedCandidate] = []
         rerank_docs: list[str] = []
-        prior_rank: dict[int, int] = {}
-        for idx, cand in enumerate(candidates):
-            prior_rank[cand.hit.chunk_id] = idx + 1
+        prior_rank = {cand.hit.chunk_id: idx for idx, cand in enumerate(candidates, start=1)}
+        # 保留所有召回候选，避免 RRF 的通道权重挤出仅靠关键词命中的正文证据
+        for cand in candidates:
             enabled = kb_configs[cand.hit.kb_id].rerank_enabled if req.rerank is None else req.rerank
             if enabled:
-                rerank_indices.append(idx)
-                rerank_text = (
+                rerank_candidates.append(cand)
+                rerank_docs.append(
                     f"{cand.hit.heading_path}\n{cand.hit.content}" if cand.hit.heading_path else cand.hit.content
                 )
-                rerank_docs.append(rerank_text)
 
         if rerank_docs:
             rerank_query = queries[0]
             scores = await reranker.rerank(rerank_query, rerank_docs)
             for item in scores:
-                candidates[rerank_indices[int(item.index)]].final_score = float(item.score)
-            candidates.sort(key=lambda c: -c.final_score)
+                rerank_candidates[int(item.index)].final_score = float(item.score)
+            candidates.sort(key=_candidate_rank_key)
+
+        # 5. 结合证据充分性（实词覆盖、版本冲突、专有实体匹配）与阈值按需筛选 Top-K 候选
+        # 按重排降序惰性校验，集齐 top_k 条充分证据后立即停止，避免对低位候选重复分词
+        selected: list[FusedCandidate] = []
+        penalized = False
+        for cand in candidates:
+            threshold = kb_configs[cand.hit.kb_id].score_threshold
+            if cand.final_score < threshold:
+                continue
+            cand_text = f"{cand.hit.heading_path}\n{cand.hit.content}" if cand.hit.heading_path else cand.hit.content
+            assessment = assess_candidate_sufficiency(
+                prepared=prepared_sufficiency,
+                candidate_text=cand_text,
+                score=cand.final_score,
+                header_text=cand.hit.heading_path,
+            )
+            if not assessment.sufficient:
+                cand.final_score = round(min(cand.final_score * assessment.score_factor, threshold * 0.5), 6)
+                penalized = True
+                continue
+            selected.append(cand)
+            if len(selected) >= top_k:
+                break
+
+        if rerank_docs:
+            if penalized:
+                candidates.sort(key=_candidate_rank_key)
             result.trace.rerank_changes = [
                 RerankChange(
                     chunk_id=c.hit.chunk_id,
@@ -156,25 +186,27 @@ class RetrievalEngine:
                 for i, c in enumerate(candidates)
             ]
 
-        # 5. 按阈值与 Top-K 筛选后批量回溯父分片并合并引用
-        selected: list[FusedCandidate] = []
-        for cand in candidates:
-            if cand.final_score < kb_configs[cand.hit.kb_id].score_threshold:
-                continue
-            selected.append(cand)
-            if len(selected) >= top_k:
-                break
-
         if not selected:
             return result
 
-        parent_ids = list({c.hit.parent_chunk_id or c.hit.chunk_id for c in selected})
-        doc_ids = list({c.hit.doc_id for c in selected})
-        parents, doc_names = await asyncio.gather(
-            self._store.find_parents_by_ids(tenant_id, user_id, kb_ids, parent_ids),
-            self._store.find_doc_names_by_ids(tenant_id, doc_ids),
-        )
+        # 6. 批量回溯父分片与文档名称并合并连续引用上下文
+        parent_ids = sorted({c.hit.parent_chunk_id or c.hit.chunk_id for c in selected})
+        doc_names = {c.hit.doc_id: c.hit.doc_name for c in selected if c.hit.doc_name}
+        missing_doc_ids = sorted({c.hit.doc_id for c in selected} - doc_names.keys())
+        parents_coro = self._store.find_parents_by_ids(tenant_id, user_id, kb_ids, parent_ids)
+        if missing_doc_ids:
+            parents, missing_names = await asyncio.gather(
+                parents_coro,
+                self._store.find_doc_names_by_ids(tenant_id, missing_doc_ids),
+            )
+            doc_names.update(missing_names)
+        else:
+            parents = await parents_coro
         parents_by_id = {p.chunk_id: p for p in parents}
         result.contexts = expand_and_merge_parents(selected, parents_by_id, doc_names, kb_configs)
         result.citations = [b.citation for b in result.contexts]
         return result
+
+
+def _candidate_rank_key(candidate: FusedCandidate) -> tuple[float, float, int]:
+    return (-round(candidate.final_score, 6), -round(candidate.fused_score, 6), candidate.hit.chunk_id)

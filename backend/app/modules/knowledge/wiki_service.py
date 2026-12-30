@@ -5,6 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.common.snowflake import next_id
 from app.common.tx import within_transaction
+from app.core.rag.retrieval.wiki import WikiIndexCache
 from app.modules.knowledge.models import WikiIssue, WikiPage, WikiRevision
 from app.modules.knowledge.repository import Repository
 from app.modules.knowledge.schemas import (
@@ -63,10 +64,12 @@ class WikiService:
         session_factory: async_sessionmaker[AsyncSession],
         repo: Repository,
         users: UserLookupProtocol,
+        wiki_cache: WikiIndexCache | None = None,
     ) -> None:
         self._session_factory = session_factory
         self._repo = repo
         self._users = users
+        self._wiki_cache = wiki_cache
 
     async def list_pages(
         self, tenant_id: int, user_id: int, kb_id: int, query: str = "", page_type: str = "", page: int = 1, page_size: int = 50
@@ -150,6 +153,8 @@ class WikiService:
                     editor_name=editor_name,
                 ),
             )
+        if self._wiki_cache is not None:
+            self._wiki_cache.invalidate(tenant_id, kb_id)
         return to_wiki_page_schema(page)
 
     async def update_page(
@@ -206,6 +211,8 @@ class WikiService:
             )
             session.expire_all()
             saved = await self._repo.find_wiki_page_by_slug(session, tenant_id, kb_id, norm_slug)
+        if self._wiki_cache is not None:
+            self._wiki_cache.invalidate(tenant_id, kb_id)
         return to_wiki_page_schema(saved)
 
     async def write_page_upsert(
@@ -254,6 +261,8 @@ class WikiService:
             deleted = await self._repo.delete_wiki_page(session, tenant_id, kb_id, normalize_slug(slug))
             if deleted == 0:
                 raise BizError(CODE_NOT_FOUND)
+        if self._wiki_cache is not None:
+            self._wiki_cache.invalidate(tenant_id, kb_id)
 
     async def list_revisions(self, tenant_id: int, user_id: int, kb_id: int, slug: str) -> list[WikiRevisionSchema]:
         async with self._session_factory() as session:

@@ -80,6 +80,7 @@ class ChunkHit:
     start_offset: int
     end_offset: int
     score: float
+    doc_name: str = ""
 
 
 @dataclass(slots=True)
@@ -92,6 +93,21 @@ class ParentChunkRecord:
     page_num: int
     start_offset: int
     end_offset: int
+
+
+@dataclass(slots=True)
+class WikiPageRecord:
+    id: int
+    kb_id: int
+    slug: str
+    title: str
+    folder_path: str
+    summary: str
+    content: str
+    outbound_links: list[str] = field(default_factory=list)
+    source_doc_ids: list[str] = field(default_factory=list)
+    status: str = "published"
+    version: int = 1
 
 
 @dataclass(slots=True)
@@ -135,6 +151,8 @@ class RetrievalTrace:
     keyword_hits: list[RankedHit] = field(default_factory=list)
     rrf_hits: list[RankedHit] = field(default_factory=list)
     rerank_changes: list[RerankChange] = field(default_factory=list)
+    wiki_hits: list[dict[str, Any]] = field(default_factory=list)
+    wiki_expanded_hits: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -143,6 +161,8 @@ class RetrievalTrace:
             "keyword_hits": [h.to_dict() for h in self.keyword_hits],
             "rrf_hits": [h.to_dict() for h in self.rrf_hits],
             "rerank_changes": [c.to_dict() for c in self.rerank_changes],
+            "wiki_hits": self.wiki_hits,
+            "wiki_expanded_hits": self.wiki_expanded_hits,
         }
 
 
@@ -166,6 +186,9 @@ class SearchRequest:
     history: list[str] = field(default_factory=list)
     sub_queries: list[str] = field(default_factory=list)
     enable_rewrite: bool = False
+    include_wiki: bool = True
+    expand_wiki_links: bool = True
+    max_wiki_neighbors: int = 3
 
 
 @dataclass(slots=True)
