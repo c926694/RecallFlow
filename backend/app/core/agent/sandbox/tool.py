@@ -20,19 +20,28 @@ def register_sandbox_tools(registry: ToolRegistry, manager: SandboxManager, scop
             scope,
             command=str(args["command"]),
             work_dir=str(args.get("work_dir") or "."),
-            timeout_seconds=float(args.get("timeout_seconds") or 30),
+            timeout_seconds=float(args.get("timeout_seconds") or 0),
         )
-        text = f"status={res.status} exit_code={res.exit_code} duration_ms={res.duration_ms}\n"
+        text = f"mode={res.execution_mode} status={res.status} exit_code={res.exit_code} duration_ms={res.duration_ms}\n"
         if res.stdout:
-            text += f"stdout:\n{res.stdout}\n"
+            suffix = "\n...[stdout 已按上限截断]" if res.stdout_truncated else ""
+            text += f"stdout:\n{res.stdout}{suffix}\n"
         if res.stderr:
-            text += f"stderr:\n{res.stderr}\n"
+            suffix = "\n...[stderr 已按上限截断]" if res.stderr_truncated else ""
+            text += f"stderr:\n{res.stderr}{suffix}\n"
         if res.error_message:
             text += f"error: {res.error_message}\n"
         return ToolResult(
             success=res.status == "ok",
             output=text.strip(),
-            data={"exit_code": res.exit_code, "status": res.status, "duration_ms": res.duration_ms},
+            data={
+                "exit_code": res.exit_code,
+                "status": res.status,
+                "duration_ms": res.duration_ms,
+                "execution_mode": res.execution_mode,
+                "stdout_truncated": res.stdout_truncated,
+                "stderr_truncated": res.stderr_truncated,
+            },
             error=res.error_message,
         )
 

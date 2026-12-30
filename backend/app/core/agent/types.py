@@ -53,6 +53,12 @@ class Citation:
     end_offset: int = 0
     snippet: str = ""
     score: float = 0.0
+    source_type: str = "document"
+    wiki_slug: str = ""
+    linked_from_slug: str = ""
+    link_direction: str = ""
+    wiki_version: int = 0
+    source_doc_ids: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -68,6 +74,12 @@ class Citation:
             "end_offset": self.end_offset,
             "snippet": self.snippet,
             "score": self.score,
+            "source_type": self.source_type,
+            "wiki_slug": self.wiki_slug,
+            "linked_from_slug": self.linked_from_slug,
+            "link_direction": self.link_direction,
+            "wiki_version": self.wiki_version,
+            "source_doc_ids": list(self.source_doc_ids),
         }
 
 

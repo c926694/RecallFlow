@@ -26,6 +26,7 @@ class Checkpoint:
     usage: Usage = field(default_factory=Usage)
     compaction_summary: str = ""
     scope_options: dict[str, Any] = field(default_factory=dict)
+    max_tool_concurrency: int = 0
 
     def to_payload(self) -> dict[str, Any]:
         return {
@@ -62,6 +63,7 @@ class Checkpoint:
             },
             "compaction_summary": self.compaction_summary,
             "scope_options": self.scope_options,
+            "max_tool_concurrency": self.max_tool_concurrency,
         }
 
     @classmethod
@@ -122,6 +124,12 @@ class Checkpoint:
                 end_offset=int(c.get("end_offset", 0)),
                 snippet=str(c.get("snippet", "")),
                 score=float(c.get("score", 0.0)),
+                source_type=str(c.get("source_type", "document")),
+                wiki_slug=str(c.get("wiki_slug", "")),
+                linked_from_slug=str(c.get("linked_from_slug", "")),
+                link_direction=str(c.get("link_direction", "")),
+                wiki_version=int(c.get("wiki_version", 0) or 0),
+                source_doc_ids=[str(x) for x in (c.get("source_doc_ids") or [])],
             )
             for c in (data.get("citations") or [])
         ]
@@ -144,6 +152,7 @@ class Checkpoint:
             usage=usage,
             compaction_summary=str(data.get("compaction_summary", "")),
             scope_options=dict(data.get("scope_options") or {}),
+            max_tool_concurrency=int(data.get("max_tool_concurrency", 0)),
         )
 
 

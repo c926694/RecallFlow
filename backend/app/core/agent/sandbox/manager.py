@@ -1,18 +1,30 @@
 import asyncio
 import difflib
+import logging
 import os
 import re
 import shutil
 import signal
 import time
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Protocol
 
-from app.core.agent.sandbox.policy import SandboxBlockedError, resolve_sandbox_path, safe_env, validate_command
+from app.core.agent.sandbox.policy import (
+    SandboxBlockedError,
+    SandboxConfig,
+    build_docker_exec_args,
+    build_rlimit_preexec,
+    resolve_sandbox_path,
+    safe_env,
+    validate_command,
+)
 
 MAX_READ_BYTES = 256 * 1024
 MAX_WRITE_BYTES = 1024 * 1024
+_STREAM_CHUNK_BYTES = 4096
+_logger = logging.getLogger(__name__)
 
 
 @dataclass(slots=True)
@@ -30,6 +42,9 @@ class SandboxExecResult:
     status: str
     duration_ms: int
     error_message: str = ""
+    stdout_truncated: bool = False
+    stderr_truncated: bool = False
+    execution_mode: str = "local"
 
 
 @dataclass(slots=True)
@@ -63,9 +78,19 @@ class SandboxAuditStore(Protocol):
 
 
 class SandboxManager:
-    def __init__(self, base_dir: str = ".scratch/sandboxes", audit_store: SandboxAuditStore | None = None) -> None:
+    def __init__(
+        self,
+        base_dir: str = ".scratch/sandboxes",
+        audit_store: SandboxAuditStore | None = None,
+        config: SandboxConfig | None = None,
+    ) -> None:
         self._base_dir = base_dir
         self._audit = audit_store
+        self._config = config or SandboxConfig()
+
+    @property
+    def config(self) -> SandboxConfig:
+        return self._config
 
     def session_dir(self, scope: SandboxScope) -> str:
         base_abs = os.path.abspath(self._base_dir)
@@ -97,17 +122,29 @@ class SandboxManager:
             return fp.write(data)
 
     async def exec_command(
-        self, scope: SandboxScope, command: str, work_dir: str = ".", timeout_seconds: float = 30.0
+        self, scope: SandboxScope, command: str, work_dir: str = ".", timeout_seconds: float = 0.0
     ) -> SandboxExecResult:
         started = time.monotonic()
         work_dir = work_dir or "."
+        mode = (self._config.mode or "local").strip().lower()
+        if mode not in {"local", "docker"}:
+            mode = "local"
+
         try:
             validate_command(command)
             root = self.session_dir(scope)
             cwd = resolve_sandbox_path(root, work_dir)
         except SandboxBlockedError as exc:
             dur = int((time.monotonic() - started) * 1000)
-            res = SandboxExecResult(exit_code=-1, stdout="", stderr="", status="blocked", duration_ms=dur, error_message=str(exc))
+            res = SandboxExecResult(
+                exit_code=-1,
+                stdout="",
+                stderr="",
+                status="blocked",
+                duration_ms=dur,
+                error_message=str(exc),
+                execution_mode=mode,
+            )
             await self._record_audit(
                 SandboxAuditRecord(
                     tenant_id=scope.tenant_id,
@@ -124,37 +161,120 @@ class SandboxManager:
             )
             return res
 
-        timeout = max(1.0, min(timeout_seconds, 120.0))
-        proc = await asyncio.create_subprocess_exec(
-            "/bin/sh",
-            "-c",
-            command,
-            cwd=cwd,
-            env=safe_env(root),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            start_new_session=True,
-        )
+        requested_timeout = timeout_seconds if timeout_seconds > 0 else self._config.default_timeout_seconds
+        timeout = max(0.5, min(float(requested_timeout), float(self._config.max_timeout_seconds)))
+        max_stdout = max(256, int(self._config.max_stdout_bytes))
+        max_stderr = max(256, int(self._config.max_stderr_bytes))
+        container_name = ""
+
+        # 1. 按配置启动受限本地子进程或受限 Docker 容器
+        try:
+            if mode == "docker":
+                container_name = f"rf-sbx-{scope.tenant_id}-{scope.session_id}-{uuid.uuid4().hex[:8]}"
+                docker_args = build_docker_exec_args(self._config, root, work_dir, command, container_name)
+                proc = await asyncio.create_subprocess_exec(
+                    *docker_args,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    start_new_session=True,
+                )
+            else:
+                proc = await asyncio.create_subprocess_exec(
+                    "/bin/sh",
+                    "-c",
+                    command,
+                    cwd=cwd,
+                    env=safe_env(root),
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    start_new_session=True,
+                    preexec_fn=build_rlimit_preexec(self._config),
+                )
+        except FileNotFoundError as exc:
+            dur = int((time.monotonic() - started) * 1000)
+            err = f"沙箱运行器不可用（mode={mode}）：{exc}"
+            await self._record_audit(
+                SandboxAuditRecord(
+                    tenant_id=scope.tenant_id,
+                    user_id=scope.user_id,
+                    session_id=scope.session_id,
+                    tool_name="shell_exec",
+                    command=command,
+                    work_dir=work_dir,
+                    exit_code=-1,
+                    duration_ms=dur,
+                    status="error",
+                    error_message=err,
+                )
+            )
+            return SandboxExecResult(
+                exit_code=-1, stdout="", stderr="", status="error", duration_ms=dur, error_message=err, execution_mode=mode
+            )
+
+        # 2. 有界读取标准输出与标准错误流，避免巨量输出引发内存膨胀，同时保留超时回收
+        stdout_buf = bytearray()
+        stderr_buf = bytearray()
+        out_state = {"truncated": False}
+        err_state = {"truncated": False}
+
+        async def _drain_bounded(
+            stream: asyncio.StreamReader | None,
+            buf: bytearray,
+            limit: int,
+            state: dict[str, bool],
+        ) -> None:
+            if stream is None:
+                return
+            while True:
+                chunk = await stream.read(_STREAM_CHUNK_BYTES)
+                if not chunk:
+                    break
+                remaining = limit - len(buf)
+                if remaining > 0:
+                    buf.extend(chunk[:remaining])
+                    if len(chunk) > remaining:
+                        state["truncated"] = True
+                else:
+                    state["truncated"] = True
+
+        out_task = asyncio.create_task(_drain_bounded(proc.stdout, stdout_buf, max_stdout, out_state))
+        err_task = asyncio.create_task(_drain_bounded(proc.stderr, stderr_buf, max_stderr, err_state))
+        wait_task = asyncio.create_task(proc.wait())
+
         status = "ok"
         error_msg = ""
         try:
-            raw_out, raw_err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+            await asyncio.wait_for(asyncio.gather(out_task, err_task, wait_task), timeout=timeout)
             exit_code = int(proc.returncode or 0)
             if exit_code != 0:
                 status = "error"
         except asyncio.TimeoutError:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            raw_out, raw_err = await proc.communicate()
+            cleanup_errors = await self._reap_process(proc, container_name=container_name)
+            await self._cancel_stream_tasks(out_task, err_task, wait_task)
             exit_code = -1
             status = "timeout"
-            error_msg = f"命令执行超过 {int(timeout)} 秒已超时终止"
+            error_msg = f"命令执行超过 {timeout:g} 秒已超时终止"
+            if cleanup_errors:
+                error_msg = f"{error_msg}（回收异常：{'；'.join(cleanup_errors)}）"
+        except asyncio.CancelledError:
+            # 外部取消协程时必须先回收进程组与 Docker 容器，记录清理异常后再原样重抛 CancelledError
+            cleanup_errors = await self._reap_process(proc, container_name=container_name)
+            await self._cancel_stream_tasks(out_task, err_task, wait_task)
+            if cleanup_errors:
+                _logger.error("沙箱命令取消后的进程/容器回收异常: %s", "; ".join(cleanup_errors))
+            raise
+        except Exception:
+            cleanup_errors = await self._reap_process(proc, container_name=container_name)
+            await self._cancel_stream_tasks(out_task, err_task, wait_task)
+            if cleanup_errors:
+                _logger.error("沙箱命令异常中断后的进程/容器回收异常: %s", "; ".join(cleanup_errors))
+            raise
 
-        stdout = raw_out.decode("utf-8", errors="replace")[:16384]
-        stderr = raw_err.decode("utf-8", errors="replace")[:8192]
+        stdout = bytes(stdout_buf).decode("utf-8", errors="replace")
+        stderr = bytes(stderr_buf).decode("utf-8", errors="replace")
         dur = int((time.monotonic() - started) * 1000)
+
+        # 3. 写入沙箱执行审计记录并返回结构化结果
         await self._record_audit(
             SandboxAuditRecord(
                 tenant_id=scope.tenant_id,
@@ -178,7 +298,66 @@ class SandboxManager:
             status=status,
             duration_ms=dur,
             error_message=error_msg,
+            stdout_truncated=out_state["truncated"],
+            stderr_truncated=err_state["truncated"],
+            execution_mode=mode,
         )
+
+    async def _cancel_stream_tasks(self, *tasks: asyncio.Task[object]) -> None:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _reap_process(self, proc: asyncio.subprocess.Process, container_name: str = "") -> list[str]:
+        # 优先按进程组强杀，Docker 模式额外执行 docker rm -f 并显式上报清理异常
+        errors: list[str] = []
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            except OSError as exc:
+                errors.append(f"终止子进程失败：{exc}")
+        except OSError as exc:
+            errors.append(f"终止进程组失败：{exc}")
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            except OSError as kill_exc:
+                errors.append(f"回退终止子进程失败：{kill_exc}")
+
+        if container_name:
+            try:
+                rm_proc = await asyncio.create_subprocess_exec(
+                    self._config.docker_binary,
+                    "rm",
+                    "-f",
+                    container_name,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                _, rm_err = await asyncio.wait_for(rm_proc.communicate(), timeout=5.0)
+                if rm_proc.returncode not in (0, None):
+                    err_text = rm_err.decode("utf-8", errors="replace").strip()
+                    if "no such container" not in err_text.lower():
+                        errors.append(f"清理容器 {container_name} 失败（rc={rm_proc.returncode}）：{err_text or '未知错误'}")
+            except Exception as exc:
+                errors.append(f"执行 docker rm -f {container_name} 异常：{exc or exc.__class__.__name__}")
+
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=3.0)
+        except Exception as exc:
+            errors.append(f"等待子进程退出异常：{exc or exc.__class__.__name__}")
+
+        if errors:
+            _logger.warning("沙箱进程/容器回收存在异常: %s", "; ".join(errors))
+        return errors
 
     async def list_files(self, scope: SandboxScope, rel_path: str = ".") -> list[SandboxFileEntry]:
         root = self.session_dir(scope)

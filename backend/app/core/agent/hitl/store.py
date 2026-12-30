@@ -1,5 +1,8 @@
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import Any, Protocol, runtime_checkable
+
+from app.core.agent.runtime.state import PendingToolCall
 
 
 @dataclass(slots=True)
@@ -53,3 +56,18 @@ class ApprovalStore(Protocol):
     async def resolve_approval(
         self, tenant_id: int, user_id: int, approval_id: int, decision: ApprovalDecision
     ) -> ApprovalTicket | None: ...
+
+
+@runtime_checkable
+class AtomicPauseStore(Protocol):
+    # 在同一事务保存审批单、检查点和双向关联
+    async def save_pause(
+        self,
+        tenant_id: int,
+        user_id: int,
+        session_id: int,
+        trace_id: int,
+        pending: PendingToolCall,
+        iteration: int,
+        build_payload: Callable[[int], dict[str, Any]],
+    ) -> tuple[int, int]: ...

@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import Any, Protocol, runtime_checkable
 
 from app.core.agent.types import Message
 
@@ -42,3 +42,11 @@ class SessionStore(Protocol):
 
     # 标记检查点已恢复完成
     async def mark_checkpoint_resumed(self, tenant_id: int, checkpoint_id: int) -> None: ...
+
+
+@runtime_checkable
+class CheckpointStateStore(Protocol):
+    # 仅当检查点处于预期状态时推进恢复状态
+    async def transition_checkpoint(
+        self, tenant_id: int, checkpoint_id: int, expected_status: str, status: str
+    ) -> None: ...
